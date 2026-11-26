@@ -5,9 +5,10 @@ import torch.nn as nn
 import tinycudann as tcnn
 import numpy as np
 import os
+from contextlib import nullcontext
 from encoding.hash_grid import HashGrid
 from encoding.vertex_feature import VertexFeature
-from integrators.lhs_rhs import extract_input, vector3_to_torch
+from integrators.lhs_rhs import extract_input
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 grid_config = {
@@ -111,6 +112,23 @@ class DModel(nn.Module):
 
         self.n_input_dims = 3 * self.var_num * 2 + 3 + 3 + 3
         self.encoding = tcnn.Encoding(self.n_input_dims, encoding_config)
+        self.jit_fusion_requested = bool(
+            config.get("jit_fusion_encoding", True)
+        )
+        self.jit_fusion_supported = False
+        if self.jit_fusion_requested:
+            supports_jit_fusion = getattr(tcnn, "supports_jit_fusion", None)
+            if supports_jit_fusion is not None:
+                self.jit_fusion_supported = bool(supports_jit_fusion())
+            if self.jit_fusion_supported:
+                self.encoding.jit_fusion = True
+        print(
+            "tiny-cuda-nn encoding JIT fusion: "
+            f"requested={self.jit_fusion_requested}, "
+            f"supported={self.jit_fusion_supported}, "
+            f"enabled={self.jit_fusion_supported}",
+            flush=True,
+        )
 
         self.vvmlp_output_dims = config.get("vvmlp_output_dims", 128)
         vvmlp_encoding_config["n_dims_to_encode"] = self.var_num
@@ -119,44 +137,71 @@ class DModel(nn.Module):
         self.mlp_input_dims = self.encoding_dim + self.encoding.n_output_dims + self.vvmlp_output_dims
         self.mlp = tcnn.Network(self.mlp_input_dims, 3, network_config)
         
-    def forward(self, si, vars: np.ndarray, buv):
+    def forward(self, si, vars: np.ndarray, buv, profiler=None):
+        timer = (
+            profiler.measure
+            if profiler is not None
+            else lambda _: nullcontext()
+        )
 
-        with dr.suspend_grad():
-            pos, dirs, normals, albedo = extract_input(si)
-            
-            count = dr.width(si.p)
-            pos = vector3_to_torch(
-                (pos - self.bb_min) / (self.bb_max - self.bb_min), count)
-            wi = vector3_to_torch(dirs, count)
-            n = vector3_to_torch(normals, count)
-            f_d = vector3_to_torch(albedo, count)
-            vars = torch.from_numpy(vars)
-            
-            # there are some nan values due to scene.ray_intersect()
-            wi[wi.isnan()] = 0.0
-            n[n.isnan()] = 0.0
+        with timer("model.drjit_to_torch"):
+            with dr.suspend_grad():
+                pos, dirs, normals, albedo = extract_input(si)
 
-            wi = (nn.functional.normalize(wi, dim=1) + 1) * 0.5
-            n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
+                count = dr.width(si.p)
+                pos = (pos - self.bb_min) / (self.bb_max - self.bb_min)
+                packed = dr.stack(
+                    [
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        dirs.x,
+                        dirs.y,
+                        dirs.z,
+                        normals.x,
+                        normals.y,
+                        normals.z,
+                        albedo.x,
+                        albedo.y,
+                        albedo.z,
+                    ],
+                    axis=0,
+                ).torch()
+                pos, wi, n, f_d = (
+                    packed.reshape(4, 3, count)
+                    .transpose(1, 2)
+                    .unbind(0)
+                )
 
-        e = self.spatial_encoding(si, buv)
+                wi[wi.isnan()] = 0.0
+                n[n.isnan()] = 0.0
+
+                wi = (nn.functional.normalize(wi, dim=1) + 1) * 0.5
+                n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
+
+        with timer("model.vertex_features"):
+            e = self.spatial_encoding(si, buv, profiler=profiler)
 
         var_num = self.var_num
-        x = torch.zeros((pos.shape[0], 3 * var_num * 2), device="cuda")
-        for i in range(var_num):
-            x[:, i * 6] = pos[:, 0]
-            x[:, i * 6 + 1] = vars[i]
-            x[:, i * 6 + 2] = pos[:, 1]
-            x[:, i * 6 + 3] = vars[i]
-            x[:, i * 6 + 4] = pos[:, 2]
-            x[:, i * 6 + 5] = vars[i]
-        x = torch.cat([x, wi, n, f_d], dim=1).to(torch.float32)
-        y = self.encoding(x)
+        with timer("model.encoding"):
+            vars = torch.as_tensor(
+                vars, device=pos.device, dtype=torch.float32)
+            pos_per_var = pos[:, None, :].expand(-1, var_num, -1)
+            var_per_pos = vars.view(1, var_num, 1).expand(
+                pos.shape[0], -1, 3)
+            x = torch.stack(
+                (pos_per_var, var_per_pos), dim=-1
+            ).reshape(pos.shape[0], var_num * 6)
+            x = torch.cat([x, wi, n, f_d], dim=1).to(torch.float32)
+            y = self.encoding(x)
 
-        v = torch.zeros((pos.shape[0], var_num), device="cuda")
-        for i in range(var_num):
-            v[:, i] = vars[i]
-        v2 = self.vvmlp(v)
+        with timer("model.variable_mlp"):
+            v = vars.view(1, var_num).expand(
+                pos.shape[0], -1).contiguous()
+            v2 = self.vvmlp(v)
 
-        y2 = self.mlp(torch.cat([e, y, v2], dim=1)).to(torch.float32).abs()
+        with timer("model.mlp"):
+            y2 = self.mlp(
+                torch.cat([e, y, v2], dim=1)
+            ).to(torch.float32).abs()
         return y2 * f_d

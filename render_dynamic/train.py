@@ -9,6 +9,7 @@ import gc
 import json
 import argparse
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -24,6 +25,10 @@ from integrators.integrator import *
 from dscene.dscene import DynamicScene
 from dscene.sample import *
 from model.helper import *
+from utils.profiler import TrainingProfiler
+
+CLEANUP_INTERVAL = 500
+
 
 def render_img(dscene, model, path, v):
     model.eval()
@@ -41,18 +46,23 @@ def render_img(dscene, model, path, v):
     img = mi.Bitmap(img)
     img.write(path)
 
-def train(dscene, model, config, out_dir, cv):
+def train(dscene, model, config, out_dir, cv, profile_steps=0):
     M = config["rhs_samples"]
     batch_size = config["batch_size"]
-    steps = config["steps"]
+    schedule_steps = config["steps"]
+    steps = (
+        min(schedule_steps, profile_steps)
+        if profile_steps > 0
+        else schedule_steps
+    )
     lr = config["learning_rate"]
     save_interval = config["save_interval"]
 
-    subdivide_start = steps // 40
-    subdivide_interval = steps // 20
-    subdivide_end = steps * 3 // 20
-    rhs_update_interval = steps // 6
-    lr_update_interval = steps // 3
+    subdivide_start = schedule_steps // 40
+    subdivide_interval = schedule_steps // 20
+    subdivide_end = schedule_steps * 3 // 20
+    rhs_update_interval = schedule_steps // 6
+    lr_update_interval = schedule_steps // 3
 
     indices = dr.arange(mi.UInt, 0, batch_size)
     indices = dr.repeat(indices, M)
@@ -62,6 +72,8 @@ def train(dscene, model, config, out_dir, cv):
     loss_fn = get_loss_fn(config["loss"])
     writer = SummaryWriter()
     tqdm_iter = tqdm(range(steps))
+    profiler = TrainingProfiler(steps) if profile_steps > 0 else None
+    timer = profiler.measure if profiler is not None else lambda _: nullcontext()
 
     _, total_area, _, _ = compute_area(dscene.scene)
     fcnt = model.spatial_encoding.fcnt
@@ -74,87 +86,103 @@ def train(dscene, model, config, out_dir, cv):
     warm_up = 100
     v = np.random.uniform(0, 1, dscene.var_num)
 
+    l_sampler: mi.Sampler = mi.load_dict({"type": "independent"})
+    r_sampler: mi.Sampler = mi.load_dict({"type": "independent"})
+
     model.train()
     for step in tqdm_iter:
+        if profiler is not None:
+            profiler.start_step(step)
 
         if step > warm_up:
             v = np.random.uniform(0, 1, dscene.var_num)
 
-        dscene.update(v)
-        scene = dscene.scene
-        model.spatial_encoding.update_data(scene, mi.traverse(scene))
+        with timer("scene.update"):
+            with timer("scene.animate"):
+                dscene.update(v)
+            scene = dscene.scene
+            with timer("scene.vertex_data"):
+                model.spatial_encoding.update_data(
+                    scene, mi.traverse(scene))
 
-        optimizer.zero_grad()
+        with timer("sample.surface"):
+            optimizer.zero_grad(set_to_none=True)
 
-        l_sampler: mi.Sampler = mi.load_dict({"type": "independent"})
-        r_sampler: mi.Sampler = mi.load_dict({"type": "independent"})
-        l_sampler.seed(step, batch_size)
-        r_sampler.seed(step, batch_size * M)
+            l_sampler.seed(step, batch_size)
+            r_sampler.seed(step, batch_size * M)
 
-        face_idx, sample_pdf, si_lhs, buv_lhs = model.spatial_encoding.sample_si(
-            l_sampler.next_1d(), l_sampler.next_2d(), l_sampler.next_2d()
-        )
-        si_rhs = dr.gather(mi.SurfaceInteraction3f, si_lhs, indices)
-        buv_rhs = dr.gather(mi.Point2f, buv_lhs, indices)
+            face_idx, sample_pdf, si_lhs, buv_lhs = model.spatial_encoding.sample_si(
+                l_sampler.next_1d(), l_sampler.next_2d(), l_sampler.next_2d()
+            )
+            si_rhs = dr.gather(mi.SurfaceInteraction3f, si_lhs, indices)
+            buv_rhs = dr.gather(mi.Point2f, buv_lhs, indices)
 
-        _, Le_lhs, out_lhs, valid_lhs = render_lhs(
-            scene, v, si_lhs, buv_lhs, model)
-        L_rhs, _, _, _, _ = render_rhs(
-            scene, v, r_sampler, si_rhs, buv_rhs, model)
+        with timer("render.lhs"):
+            _, Le_lhs, out_lhs, valid_lhs = render_lhs(
+                scene, v, si_lhs, buv_lhs, model, profiler=profiler)
+        with timer("render.rhs"):
+            L_rhs, _, _, _, _ = render_rhs(
+                scene, v, r_sampler, si_rhs, buv_rhs, model,
+                profiler=profiler)
 
-        valid_lhs = valid_lhs.torch().bool()
-        out_lhs[~valid_lhs] = 0.0
-        lhs = Le_lhs.torch().transpose(0, 1) + out_lhs
+        with timer("train.prepare"):
+            valid_lhs = valid_lhs.torch().bool()
+            out_lhs[~valid_lhs] = 0.0
+            lhs = Le_lhs.torch().transpose(0, 1) + out_lhs
 
-        rhs = L_rhs.torch().transpose(0, 1)
-        rhs = rhs.reshape(batch_size, M, 3)
+            rhs = L_rhs.torch().transpose(0, 1)
+            rhs = rhs.reshape(batch_size, M, 3)
 
-        weight = (sample_pdf * total_area).reshape(-1, 1)
-        loss_tensor = loss_fn(lhs, rhs, weight)
-        loss = torch.mean(loss_tensor)
-        batch_loss += loss.item()
+            weight = (sample_pdf * total_area).reshape(-1, 1)
+            loss_tensor = loss_fn(lhs, rhs, weight)
+            loss = torch.mean(loss_tensor)
+            loss_value = loss.item()
+            batch_loss += loss_value
 
-        loss.backward()
-        optimizer.step()
+        with timer("train.backward"):
+            loss.backward()
+        with timer("train.optimizer"):
+            optimizer.step()
 
-        tqdm_iter.set_description(f"loss: {loss.item():.4f}")
-        torch.cuda.empty_cache()
-        dr.flush_malloc_cache()
-        gc.collect()
+        with timer("train.maintenance"):
+            tqdm_iter.set_description(f"loss: {loss_value:.4f}")
+            if step % CLEANUP_INTERVAL == CLEANUP_INTERVAL - 1:
+                torch.cuda.empty_cache()
+                dr.flush_malloc_cache()
+                gc.collect()
 
         if config.get("use_subdivide", False) and step > subdivide_start and step < subdivide_end:
-            ltensor = loss_tensor.mean(dim=1).detach()
-            surface_loss = scatter(
-                ltensor, face_idx.to(torch.int64), dim=0, dim_size=fcnt, reduce="mean")
-            surface_radiance = scatter(
-                lhs.norm(dim=1).detach(), face_idx.to(torch.int64), dim=0, dim_size=fcnt, reduce="mean")
-            avg_area = model.spatial_encoding.avg_area()
-            surface_loss = surface_loss * avg_area * torch.log(surface_radiance + 1)
+            with timer("adapt.subdivide"):
+                ltensor = loss_tensor.mean(dim=1).detach()
+                surface_loss = scatter(
+                    ltensor, face_idx.to(torch.int64), dim=0, dim_size=fcnt, reduce="mean")
+                surface_radiance = scatter(
+                    lhs.norm(dim=1).detach(), face_idx.to(torch.int64), dim=0, dim_size=fcnt, reduce="mean")
+                avg_area = model.spatial_encoding.avg_area()
+                surface_loss = surface_loss * avg_area * torch.log(surface_radiance + 1)
 
-            subdivide_surface_loss += surface_loss.cpu().numpy()
-            square_diff = (ltensor - surface_loss[face_idx]) ** 2
-            surface_var = scatter(
-                square_diff, face_idx.to(torch.int64), dim=0, dim_size=fcnt, reduce="mean")
-            subdivide_surface_var += surface_var.cpu().numpy() 
+                subdivide_surface_loss += surface_loss.cpu().numpy()
+                square_diff = (ltensor - surface_loss[face_idx]) ** 2
+                surface_var = scatter(
+                    square_diff, face_idx.to(torch.int64), dim=0, dim_size=fcnt, reduce="mean")
+                subdivide_surface_var += surface_var.cpu().numpy()
 
-            if step % subdivide_interval == subdivide_interval - 1 and model.spatial_encoding.finish_subdivide():
-                print("Finish subdivide ", step)
-            # update subdivide level
-            elif step % subdivide_interval == subdivide_interval - 1:
+                if step % subdivide_interval == subdivide_interval - 1 and model.spatial_encoding.finish_subdivide():
+                    print("Finish subdivide ", step)
+                elif step % subdivide_interval == subdivide_interval - 1:
+                    value = subdivide_surface_loss.copy()
+                    value_mean = value.mean()
+                    value_std = value.std()
+                    new_level = np.zeros_like(value, dtype=np.int32)
+                    mask = (value > value_mean + 2 * value_std)
+                    new_level[mask] = np.floor((value - value_mean) / value_std - 1)[mask]
+                    new_level = np.maximum(new_level, 0)
+                    model.spatial_encoding.update(torch.from_numpy(new_level).cuda())
 
-                value = subdivide_surface_loss.copy()
-                value_mean = value.mean()
-                value_std = value.std()
-                new_level = np.zeros_like(value, dtype=np.int32)
-                mask = (value > value_mean + 2 * value_std)
-                new_level[mask] = np.floor((value - value_mean) / value_std - 1)[mask]
-                new_level = np.maximum(new_level, 0)
-                model.spatial_encoding.update(torch.from_numpy(new_level).cuda())
-                
-                subdivide_surface_loss = np.zeros(fcnt, dtype=np.float32)
-                subdivide_surface_var = np.zeros(fcnt, dtype=np.float32)
-
-                optimizer = torch.optim.Adam(model.parameters(), lr=current_lr)
+                    subdivide_surface_loss = np.zeros(fcnt, dtype=np.float32)
+                    subdivide_surface_var = np.zeros(fcnt, dtype=np.float32)
+                    optimizer = torch.optim.Adam(
+                        model.parameters(), lr=current_lr)
 
         if step % save_interval == save_interval - 1:
             writer.add_scalar("loss", batch_loss / save_interval, step)
@@ -177,14 +205,37 @@ def train(dscene, model, config, out_dir, cv):
             current_lr = current_lr * 0.33
             optimizer = torch.optim.Adam(model.parameters(), lr=current_lr)
 
+        if profiler is not None:
+            profiler.finish_step()
+
+    writer.close()
+    if profiler is not None:
+        profiler.report()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Dynamic Neural Radiosity")
     parser.add_argument("-c", type=str, required=True)
     parser.add_argument("-m", type=str, default="")
+    parser.add_argument(
+        "--profile-steps",
+        type=int,
+        default=0,
+        help="Run only this many steps with synchronized stage timings.",
+    )
+    parser.add_argument(
+        "--jit-fusion-encoding",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable tiny-cuda-nn JIT fusion for the encoding.",
+    )
 
     args = parser.parse_args()
     config = json.load(open(args.c, "r"))
+    if args.jit_fusion_encoding is not None:
+        config.setdefault("model", {})["jit_fusion_encoding"] = (
+            args.jit_fusion_encoding
+        )
 
     out_dir = "result/" + config["output"]
     if not os.path.exists(out_dir):
@@ -201,4 +252,11 @@ if __name__ == "__main__":
 
     # training parameters
 
-    train(dscene, model, config["train"], out_dir, np.array(config["v"]))
+    train(
+        dscene,
+        model,
+        config["train"],
+        out_dir,
+        np.array(config["v"]),
+        profile_steps=args.profile_steps,
+    )

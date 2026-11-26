@@ -4,6 +4,7 @@ import drjit as dr
 import torch.nn as nn
 import numpy as np
 import os
+from contextlib import nullcontext
 
 from dscene.sample import valid_shape
 from tqdm import tqdm
@@ -224,7 +225,7 @@ class VertexFeature(nn.Module):
         sample_weight = (w_vertex + self.w_area) / 2
         sample_weight = np.maximum(sample_weight, 1e-8)
         sample_weight = sample_weight / sample_weight.sum()
-        self.sample_weight = sample_weight
+        self.set_sample_weight(sample_weight)
 
         self.n_params = int(np.ceil(self.vcnt / 32) * 32)
         self.embeddings = nn.Parameter(torch.empty(self.n_params, self.feature_dim))
@@ -234,6 +235,13 @@ class VertexFeature(nn.Module):
         w_vertices = (self.subdivide_level + 2) * (self.subdivide_level + 3) // 2
         avg = self.faces_area / w_vertices
         return avg
+
+    def set_sample_weight(self, sample_weight):
+        self.sample_weight = np.ascontiguousarray(sample_weight)
+        self.sample_distribution = mi.DiscreteDistribution(self.sample_weight)
+        self.sample_weight_torch = torch.from_numpy(self.sample_weight).to(
+            device=self.faces_area.device
+        )
 
     def update_data(self, scene: mi.Scene, params: mi.SceneParameters):
         
@@ -248,16 +256,14 @@ class VertexFeature(nn.Module):
     
 
     def sample_si(self, sample1: mi.Float, sample2: mi.Point2f, sample3: mi.Point2f):
-        sampler = mi.DiscreteDistribution(self.sample_weight)
-        face_idx = sampler.sample(sample1)
+        face_idx = self.sample_distribution.sample(sample1)
         fidx = mi.Int32(face_idx).torch().cuda()
-        w = torch.from_numpy(self.sample_weight).cuda()
-        sample_pdf = w[fidx] / self.faces_area[fidx]
+        sample_pdf = self.sample_weight_torch[fidx] / self.faces_area[fidx]
 
         if torch.isnan(sample_pdf).any():
             i = torch.isnan(sample_pdf)
             fidx[i] = sample_pdf[~i].argmax().int()
-            sample_pdf = w[fidx] / self.faces_area[fidx]
+            sample_pdf = self.sample_weight_torch[fidx] / self.faces_area[fidx]
 
         shape_idx = self.faces_ref[fidx]
         vertices_idx = self.voffsets[shape_idx] + self.faces[fidx]
@@ -326,7 +332,7 @@ class VertexFeature(nn.Module):
         sample_weight = (self.w_area + w_vertices.cpu().numpy()) / 2
         sample_weight = np.maximum(sample_weight, 1e-8)
         sample_weight = sample_weight / sample_weight.sum()
-        self.sample_weight = sample_weight
+        self.set_sample_weight(sample_weight)
 
     def generate_feature(self, new_level):
         shape_idx = torch.zeros((0, 1), dtype=torch.int32)
@@ -367,32 +373,46 @@ class VertexFeature(nn.Module):
             self.virtual_offsets = offsets.cuda()
 
 
-    def forward(self, si, buv):
+    def forward(self, si, buv, profiler=None):
+        timer = (
+            profiler.measure
+            if profiler is not None
+            else lambda _: nullcontext()
+        )
 
-        with dr.suspend_grad():
-            shape_idx = dr.reinterpret_array(
-                mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
-            prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
-            buv = point2_to_torch(buv, shape_idx.numel())
-            buv[:, 0] = torch.clamp(buv[:, 0], min=0, max=1)
-            buv[:, 1] = torch.clamp(
-                buv[:, 1],
-                min=torch.zeros_like(buv[:, 1]),
-                max=1 - buv[:, 0],
-            )
-            mask = si.is_valid().torch().to(torch.bool)
-            if mask.shape[0] != shape_idx.shape[0]:
-                mask = torch.ones(shape_idx.shape[0], dtype=torch.bool, device=mask.device)
-            shape_idx[~mask] = 0
+        with timer("vertex.prepare"):
+            with dr.suspend_grad():
+                shape_idx = dr.reinterpret_array(
+                    mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
+                prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
+                buv = point2_to_torch(buv, shape_idx.numel())
+                buv[:, 0] = torch.clamp(buv[:, 0], min=0, max=1)
+                buv[:, 1] = torch.clamp(
+                    buv[:, 1],
+                    min=torch.zeros_like(buv[:, 1]),
+                    max=1 - buv[:, 0],
+                )
+                mask = si.is_valid().torch().to(torch.bool)
+                if mask.shape[0] != shape_idx.shape[0]:
+                    mask = torch.ones(
+                        shape_idx.shape[0],
+                        dtype=torch.bool,
+                        device=mask.device,
+                    )
+                shape_idx[~mask] = 0
 
-        face_idx = self.foffsets[shape_idx] + prim_idx
-        mask = mask & (face_idx < self.fcnt)
-        face_idx[~mask] = 0
-        feature_idx, uv = self.compute_feature_idx(shape_idx, face_idx, buv)
-        mask = mask & ~torch.any((feature_idx >= self.n_params), dim=1)
-        feature_idx[~mask] = 0
+            face_idx = self.foffsets[shape_idx] + prim_idx
+            mask = mask & (face_idx < self.fcnt)
+            face_idx[~mask] = 0
+            feature_idx, uv = self.compute_feature_idx(
+                shape_idx, face_idx, buv)
+            mask = mask & ~torch.any(
+                (feature_idx >= self.n_params), dim=1)
+            feature_idx[~mask] = 0
 
-        x = self.embeddings[feature_idx]
-        uv = torch.cat([1 - uv.sum(dim=1).unsqueeze(1), uv], dim=1)
-        x = torch.sum(x * uv.unsqueeze(2), dim=1)
+        with timer("vertex.lookup"):
+            x = self.embeddings[feature_idx]
+            uv = torch.cat(
+                [1 - uv.sum(dim=1).unsqueeze(1), uv], dim=1)
+            x = torch.sum(x * uv.unsqueeze(2), dim=1)
         return x

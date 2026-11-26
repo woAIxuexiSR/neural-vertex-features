@@ -131,6 +131,7 @@ def render_lhs(
     si: mi.SurfaceInteraction3f,
     buv: mi.Point2f,
     model,
+    profiler=None,
 ):
 
     with dr.suspend_grad():
@@ -141,7 +142,11 @@ def render_lhs(
             si.wi.z < 0
         ))
         
-        out = model(si, v, buv)
+        if profiler is None:
+            out = model(si, v, buv)
+        else:
+            with profiler.measure("lhs.model"):
+                out = model(si, v, buv, profiler=profiler)
 
         not_emitter = (Le.x == 0.0) & (Le.y == 0.0) & (Le.z == 0.0)
         active_nr = valid & not_emitter
@@ -164,7 +169,11 @@ def render_rhs(
     si: mi.SurfaceInteraction3f,
     buv: mi.Point2f,
     model,
+    profiler=None,
 ):
+
+    if profiler is not None:
+        profiler.start_segment("rhs.path_core")
 
     si: mi.SurfaceInteraction3f = mi.SurfaceInteraction3f(si)
     ray: mi.Ray3f = mi.Ray3f(si.p, si.to_world(si.wi))
@@ -296,7 +305,12 @@ def render_rhs(
     )
     active_nr = active & ~null_face & si.is_valid() & not_emitter
 
-    out = model(si, v, buv)
+    if profiler is None:
+        out = model(si, v, buv)
+    else:
+        profiler.stop_segment("rhs.path_core")
+        with profiler.measure("rhs.model"):
+            out = model(si, v, buv, profiler=profiler)
 
     Le = mi.Color3f(result)
     out_mi = mi.Color3f(

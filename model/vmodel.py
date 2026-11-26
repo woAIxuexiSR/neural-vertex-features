@@ -5,6 +5,7 @@ import torch.nn as nn
 import tinycudann as tcnn
 import numpy as np
 import os
+from contextlib import nullcontext
 
 from encoding.frequency import Frequency
 from encoding.dense_grid import DenseGrid
@@ -58,6 +59,23 @@ class VModel(nn.Module):
 
         # encoding
         self.encoding = tcnn.Encoding(3 + 3 + 3, encoding_config)
+        self.jit_fusion_requested = bool(
+            config.get("jit_fusion_encoding", True)
+        )
+        self.jit_fusion_supported = False
+        if self.jit_fusion_requested:
+            supports_jit_fusion = getattr(tcnn, "supports_jit_fusion", None)
+            if supports_jit_fusion is not None:
+                self.jit_fusion_supported = bool(supports_jit_fusion())
+            if self.jit_fusion_supported:
+                self.encoding.jit_fusion = True
+        print(
+            "tiny-cuda-nn encoding JIT fusion: "
+            f"requested={self.jit_fusion_requested}, "
+            f"supported={self.jit_fusion_supported}, "
+            f"enabled={self.jit_fusion_supported}",
+            flush=True,
+        )
         
         # mlp
         self.n_hidden_layers = config["n_hidden_layers"]
@@ -78,24 +96,36 @@ class VModel(nn.Module):
         # network_config["n_hidden_layers"] = self.n_hidden_layers
         # self.mlp = tcnn.Network(self.n_input_dims, 3, network_config)
 
-    def forward(self, si, vars: np.ndarray, buv):
+    def forward(self, si, vars: np.ndarray, buv, profiler=None):
+        timer = (
+            profiler.measure
+            if profiler is not None
+            else lambda _: nullcontext()
+        )
 
-        with dr.suspend_grad():
-            _, dirs, normals, albedo = extract_input(si)
+        with timer("model.drjit_to_torch"):
+            with dr.suspend_grad():
+                _, dirs, normals, albedo = extract_input(si)
 
-            count = dr.width(si.p)
-            wi = vector3_to_torch(dirs, count)
-            n = vector3_to_torch(normals, count)
-            f_d = vector3_to_torch(albedo, count)
+                count = dr.width(si.p)
+                wi = vector3_to_torch(dirs, count)
+                n = vector3_to_torch(normals, count)
+                f_d = vector3_to_torch(albedo, count)
 
-            wi[wi.isnan()] = 0.0
-            n[n.isnan()] = 0.0
-            
-            wi = (nn.functional.normalize(wi, dim=1) + 1) * 0.5
-            n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
-        
-        x = self.spatial_encoding(si, buv)
-        e = self.encoding(torch.cat([wi, n, f_d], dim=1)).to(torch.float32)
-        x = torch.cat([x, e], dim=1)
+                wi[wi.isnan()] = 0.0
+                n[n.isnan()] = 0.0
 
-        return self.mlp(x).to(torch.float32).abs() * f_d
+                wi = (nn.functional.normalize(wi, dim=1) + 1) * 0.5
+                n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
+
+        with timer("model.vertex_features"):
+            x = self.spatial_encoding(si, buv, profiler=profiler)
+        with timer("model.encoding"):
+            e = self.encoding(
+                torch.cat([wi, n, f_d], dim=1)
+            ).to(torch.float32)
+            x = torch.cat([x, e], dim=1)
+        with timer("model.mlp"):
+            output = self.mlp(x).to(torch.float32).abs() * f_d
+
+        return output
