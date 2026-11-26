@@ -7,6 +7,7 @@ import numpy as np
 import os
 from encoding.hash_grid import HashGrid
 from encoding.vertex_feature import VertexFeature
+from integrators.lhs_rhs import extract_input, vector3_to_torch
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 grid_config = {
@@ -67,18 +68,6 @@ vvmlp_network_config = {
     "n_hidden_layers": 4,
 }
 
-def extract_input(si: mi.SurfaceInteraction3f):
-    pos = si.p
-    dirs = si.to_world(si.wi)
-    normals = si.sh_frame.n
-    normals = dr.select(dr.dot(dirs, normals) < 0, -normals, normals)
-
-    si_view = mi.SurfaceInteraction3f(si)
-    si_view.wi = mi.Point3f([0.353553, 0.353553, 0.866025])
-    albedo = si_view.bsdf().eval_diffuse_reflectance(si_view)
-
-    return pos, dirs, normals, albedo
-
 class DModel(nn.Module):
 
     def __init__(self, dscene, config: dict):
@@ -135,10 +124,12 @@ class DModel(nn.Module):
         with dr.suspend_grad():
             pos, dirs, normals, albedo = extract_input(si)
             
-            pos = ((pos - self.bb_min) / (self.bb_max - self.bb_min)).torch()
-            wi = dirs.torch()
-            n = normals.torch()
-            f_d = albedo.torch()
+            count = dr.width(si.p)
+            pos = vector3_to_torch(
+                (pos - self.bb_min) / (self.bb_max - self.bb_min), count)
+            wi = vector3_to_torch(dirs, count)
+            n = vector3_to_torch(normals, count)
+            f_d = vector3_to_torch(albedo, count)
             vars = torch.from_numpy(vars)
             
             # there are some nan values due to scene.ray_intersect()

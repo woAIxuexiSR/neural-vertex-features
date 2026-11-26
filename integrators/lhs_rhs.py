@@ -12,6 +12,46 @@ def active_mask(value):
     return bool(value) if mi.variant().startswith("scalar") else value
 
 
+def vector3_to_torch(value, expected_count=None):
+    value = value.torch() if hasattr(value, "torch") else value
+    if (
+        value.ndim == 2
+        and value.shape[0] == 3
+        and (expected_count is None or value.shape[1] == expected_count)
+    ):
+        value = value.transpose(0, 1)
+    if value.ndim != 2 or value.shape[1] != 3:
+        raise ValueError(
+            f"Expected Vector3f samples with shape [N, 3], got {tuple(value.shape)}"
+        )
+    return value.contiguous()
+
+
+def extract_input(si: mi.SurfaceInteraction3f):
+    pos = si.p
+    dirs = si.to_world(si.wi)
+    normals = si.sh_frame.n
+    normals = dr.select(dr.dot(dirs, normals) < 0, -normals, normals)
+
+    si_view = mi.SurfaceInteraction3f(si)
+    si_view.wi = mi.Point3f([0.353553, 0.353553, 0.866025])
+    bsdf = si_view.bsdf()
+
+    diffuse_reflectance = bsdf.eval_attribute_3(
+        "diffuse_reflectance", si_view)
+    reflectance = bsdf.eval_attribute_3("reflectance", si_view)
+    has_diffuse_reflectance = bsdf.has_attribute(
+        "diffuse_reflectance")
+    has_reflectance = bsdf.has_attribute("reflectance")
+    albedo = dr.select(
+        has_diffuse_reflectance,
+        diffuse_reflectance,
+        dr.select(has_reflectance, reflectance, mi.Color3f(0.0)),
+    )
+
+    return pos, dirs, normals, albedo
+
+
 def ray_intersect_with_buv(scene, ray, active=True):
     active = active_mask(active)
     pi = scene.ray_intersect_preliminary(ray, active=active)

@@ -104,9 +104,9 @@ def train(dscene, model, config, out_dir, cv):
 
         valid_lhs = valid_lhs.torch().bool()
         out_lhs[~valid_lhs] = 0.0
-        lhs = Le_lhs.torch() + out_lhs
+        lhs = Le_lhs.torch().transpose(0, 1) + out_lhs
 
-        rhs = L_rhs.torch()
+        rhs = L_rhs.torch().transpose(0, 1)
         rhs = rhs.reshape(batch_size, M, 3)
 
         weight = (sample_pdf * total_area).reshape(-1, 1)

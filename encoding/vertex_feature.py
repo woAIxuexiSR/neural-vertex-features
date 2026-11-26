@@ -10,12 +10,29 @@ from tqdm import tqdm
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
+
+def point2_to_torch(value, expected_count=None):
+    value = value.torch() if hasattr(value, "torch") else value
+    if (
+        value.ndim == 2
+        and value.shape[0] == 2
+        and (expected_count is None or value.shape[1] == expected_count)
+    ):
+        value = value.transpose(0, 1)
+    if value.ndim != 2 or value.shape[1] != 2:
+        raise ValueError(
+            f"Expected Point2f samples with shape [N, 2], got {tuple(value.shape)}"
+        )
+    return value.contiguous()
+
+
 def extract_data(scene: mi.Scene, params: mi.SceneParameters):
 
     shape_ptrs = scene.shapes_dr()
     shape_idx = dr.reinterpret_array(
         mi.Int, dr.reinterpret_array(mi.UInt, shape_ptrs))
     shape_ids = [[shape_ptr.id(), shape_ptr, shape_idx[i]] for i, shape_ptr in enumerate(shape_ptrs)]
+    parameter_keys = set(params.keys())
 
     num_shapes = len(scene.shapes())
     idx_map = torch.zeros(num_shapes + 1, dtype=torch.int32)
@@ -28,13 +45,22 @@ def extract_data(scene: mi.Scene, params: mi.SceneParameters):
     for i, [shape_id, shape_ptr, idx] in enumerate(sorted(shape_ids, key=lambda x: x[0])):
         if valid_shape(shape_ptr):
 
-            shape_vertices = params[str(shape_id) + ".positions"].numpy().reshape((-1, 3)).astype(np.float64)
-            shape_faces = params[str(shape_id) + ".faces"].numpy().reshape((-1, 3))
+            shape_name = str(shape_id)
+            shape_vertices = params[shape_name + ".positions"].numpy().reshape((-1, 3)).astype(np.float64)
+            shape_faces = params[shape_name + ".faces"].numpy().reshape((-1, 3))
             shape_faces_ref = np.ones(shape_faces.shape[0], dtype=np.int32) * idx
-            shape_normals = params[str(shape_id) + ".normals"].numpy().reshape((-1, 3)).astype(np.float64)
+            normals_key = shape_name + ".normals"
+            if normals_key in parameter_keys:
+                shape_normals = params[normals_key].numpy().reshape((-1, 3)).astype(np.float64)
+            else:
+                shape_normals = np.zeros((shape_vertices.shape[0], 3), dtype=np.float64)
             if shape_normals.shape[0] == 0:
                 shape_normals = np.zeros((shape_vertices.shape[0], 3), dtype=np.float64)
-            shape_texcoords = params[str(shape_id) + ".texcoords"].numpy().reshape((-1, 2)).astype(np.float64)
+            texcoords_key = shape_name + ".texcoords"
+            if texcoords_key in parameter_keys:
+                shape_texcoords = params[texcoords_key].numpy().reshape((-1, 2)).astype(np.float64)
+            else:
+                shape_texcoords = np.zeros((shape_vertices.shape[0], 2), dtype=np.float64)
             if shape_texcoords.shape[0] == 0:
                 shape_texcoords = np.zeros((shape_vertices.shape[0], 2), dtype=np.float64)
             vertices.append(shape_vertices)
@@ -82,6 +108,7 @@ def sample_triangle(
     texcoords: torch.Tensor,
     sample: torch.Tensor,
 ):
+    sample = point2_to_torch(sample)
     t = torch.sqrt(1 - sample[:, 0])
     u, v = 1.0 - t, sample[:, 1] * t
     bary_coords = torch.stack([1 - u - v, u, v], dim=1)
@@ -222,7 +249,7 @@ class VertexFeature(nn.Module):
             self.vertices[vertices_idx],
             self.normals[vertices_idx],
             self.texcoords[vertices_idx],
-            sample2.torch()
+            point2_to_torch(sample2, fidx.shape[0])
         )
         prim_idx = fidx - self.foffsets[shape_idx]
         ps.pdf = mi.Float(1.0)
@@ -328,7 +355,7 @@ class VertexFeature(nn.Module):
             shape_idx = dr.reinterpret_array(
                 mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
             prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
-            buv = buv.torch()
+            buv = point2_to_torch(buv, shape_idx.numel())
             buv[:, 0] = torch.clamp(buv[:, 0], min=0, max=1)
             buv[:, 1] = torch.clamp(
                 buv[:, 1],

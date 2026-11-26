@@ -5,6 +5,8 @@ import torch.nn as nn
 import tinycudann as tcnn
 import numpy as np
 
+from integrators.lhs_rhs import extract_input, vector3_to_torch
+
 grid_config = {
     "otype": "HashGrid",
     "n_dims_to_encode": 3,
@@ -68,19 +70,14 @@ class DNRField(nn.Module):
     def forward(self, si, vars: np.ndarray):
         
         with dr.suspend_grad():
-            pos = si.p
-            dirs = si.to_world(si.wi)
-            normals = si.sh_frame.n
-            normals = dr.select(dr.dot(dirs, normals) < 0, -normals, normals)
+            pos, dirs, normals, albedo = extract_input(si)
 
-            si_view = mi.SurfaceInteraction3f(si)
-            si_view.wi = mi.Point3f([0.353553, 0.353553, 0.866025])
-            albedo = si_view.bsdf().eval_diffuse_reflectance(si_view)
-
-            pos = ((pos - self.bb_min) / (self.bb_max - self.bb_min)).torch()
-            wi = dirs.torch()
-            n = normals.torch()
-            f_d = albedo.torch()
+            count = dr.width(si.p)
+            pos = vector3_to_torch(
+                (pos - self.bb_min) / (self.bb_max - self.bb_min), count)
+            wi = vector3_to_torch(dirs, count)
+            n = vector3_to_torch(normals, count)
+            f_d = vector3_to_torch(albedo, count)
             # r = roughness.torch()[:, None]
             
             # there are some nan values due to scene.ray_intersect()

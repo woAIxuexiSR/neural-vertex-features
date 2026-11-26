@@ -12,6 +12,7 @@ from encoding.hash_grid import HashGrid, TCNNGrid
 from encoding.compact_hash import CompactHash
 from encoding.vertex_feature import VertexFeature
 from encoding.kplanes import KPlanes
+from integrators.lhs_rhs import extract_input, vector3_to_torch
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
@@ -80,17 +81,12 @@ class VModel(nn.Module):
     def forward(self, si, vars: np.ndarray, buv):
 
         with dr.suspend_grad():
-            dirs = si.to_world(si.wi)
-            normals = si.sh_frame.n
-            # upside = (dr.dot(dirs, normals) < 0).torch().to(torch.bool)
-            normals = dr.select(dr.dot(dirs, normals) < 0, -normals, normals)
-            si_view = mi.SurfaceInteraction3f(si)
-            si_view.wi = mi.Point3f([0.353553, 0.353553, 0.866025])
-            albedo = si_view.bsdf().eval_diffuse_reflectance(si_view)
+            _, dirs, normals, albedo = extract_input(si)
 
-            wi = dirs.torch()
-            n = normals.torch()
-            f_d = albedo.torch()
+            count = dr.width(si.p)
+            wi = vector3_to_torch(dirs, count)
+            n = vector3_to_torch(normals, count)
+            f_d = vector3_to_torch(albedo, count)
 
             wi[wi.isnan()] = 0.0
             n[n.isnan()] = 0.0

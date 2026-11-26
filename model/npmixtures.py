@@ -8,6 +8,7 @@ import os
 
 from encoding.hash_grid import HashGrid
 from encoding.vertex_feature import VertexFeature
+from integrators.lhs_rhs import extract_input, vector3_to_torch
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
@@ -87,18 +88,12 @@ class NPMixtures(nn.Module):
     def forward(self, si, vars: np.ndarray, buv):
 
         with dr.suspend_grad():
-            pos = si.p
-            dirs = si.to_world(si.wi)
-            normals = si.sh_frame.n
-            # upside = (dr.dot(dirs, normals) < 0).torch().to(torch.bool)
-            normals = dr.select(dr.dot(dirs, normals) < 0, -normals, normals)
-            si_view = mi.SurfaceInteraction3f(si)
-            si_view.wi = mi.Point3f([0.353553, 0.353553, 0.866025])
-            albedo = si_view.bsdf().eval_diffuse_reflectance(si_view)
+            pos, dirs, normals, albedo = extract_input(si)
 
-            wi = dirs.torch()
-            n = normals.torch()
-            f_d = albedo.torch()
+            count = dr.width(si.p)
+            wi = vector3_to_torch(dirs, count)
+            n = vector3_to_torch(normals, count)
+            f_d = vector3_to_torch(albedo, count)
 
             wi[wi.isnan()] = 0.0
             n[n.isnan()] = 0.0
@@ -107,7 +102,8 @@ class NPMixtures(nn.Module):
             n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
 
         if self.encoding_type == "hash_grid":
-            pos = ((pos - self.bb_min) / (self.bb_max - self.bb_min)).torch()
+            pos = vector3_to_torch(
+                (pos - self.bb_min) / (self.bb_max - self.bb_min), count)
             x = self.spatial_encoding(pos)
         elif self.encoding_type == "vertex":
             x = self.spatial_encoding(si, buv)
