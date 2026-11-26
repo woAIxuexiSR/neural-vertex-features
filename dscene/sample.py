@@ -2,8 +2,9 @@ import mitsuba as mi
 import drjit as dr
 import numpy as np
 import torch
+import os
 
-mi.set_variant("cuda_rgb")
+mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
 def valid_shape(shape: mi.Shape) -> bool:
     return not shape.is_emitter() and mi.has_flag(
@@ -18,7 +19,7 @@ def compute_area(scene: mi.Scene):
     for shape in scene.shapes():
         if valid_shape(shape):
             m_area.append(shape.surface_area())
-            vnum = params[str(shape.id()) + ".vertex_positions"].numpy().shape[0] // 3
+            vnum = params[str(shape.id()) + ".positions"].numpy().shape[0]
             m_vertices.append([vnum])
         else:
             m_area.append([0])
@@ -40,7 +41,7 @@ def sample_si(
     sample2: mi.Point2f,
     sample3: mi.Point2f,
     active=True,
-) -> mi.SurfaceInteraction3f:
+) -> tuple[mi.Int, mi.Float, mi.SurfaceInteraction3f]:
     sampler = mi.DiscreteDistribution(sample_weight)
     shape_idx = sampler.sample(sample1, active)
     shapes: mi.Shape = dr.gather(mi.ShapePtr, scene.shapes_dr(), shape_idx, active)
@@ -49,8 +50,7 @@ def sample_si(
     ps = shapes.sample_position(0, sample2, active)
     si = mi.SurfaceInteraction3f(ps, dr.zeros(mi.Color0f))
     si.shape = shapes
-    si.prim_index = ps.pidx
-    si.buv = ps.buv
+    si.prim_index = mi.UInt32(0)
     si.t = mi.Float(0)
 
     active_two_sided = mi.has_flag(si.bsdf().flags(), mi.BSDFFlags.BackSide)
@@ -75,10 +75,15 @@ def barycentric_coords(p, vertices):
     a11 = torch.sum(du * du, axis=1)
     a12 = torch.sum(du * dv, axis=1)
     a22 = torch.sum(dv * dv, axis=1)
-    inv_det = 1 / (a11 * a22 - a12 * a12)
+    det = a11 * a22 - a12 * a12
+    inv_det = torch.where(det != 0, torch.reciprocal(det), torch.zeros_like(det))
 
     u = (a22 * b1 - a12 * b2) * inv_det
     v = (a11 * b2 - a12 * b1) * inv_det
     w = 1 - u - v
 
-    return u, v, w
+    return (
+        torch.nan_to_num(u, nan=0.0, posinf=0.0, neginf=0.0),
+        torch.nan_to_num(v, nan=0.0, posinf=0.0, neginf=0.0),
+        torch.nan_to_num(w, nan=0.0, posinf=0.0, neginf=0.0),
+    )

@@ -26,7 +26,7 @@ if __name__ == "__main__":
 
     # prepare scene
 
-    scene: mi.Scene = mi.load_file(config["scene"])
+    scene: mi.Scene = mi.load_file(config["scene"], optimize=False)
     dscene = DynamicScene(scene)
 
     # rendering

@@ -30,7 +30,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     config = json.load(open(args.c, "r"))
 
-    scene: mi.Scene = mi.load_file(config["scene"])
+    scene: mi.Scene = mi.load_file(config["scene"], optimize=False)
     dscene = DynamicScene(scene)
 
     if "animation" in config:
