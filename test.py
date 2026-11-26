@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 
 import drjit as dr
 import imgui
@@ -12,7 +13,7 @@ from integrators.integrator import LHSIntegrator, LevelIntegrator, RHSIntegrator
 from model.helper import get_model
 from utils.ui import UI
 
-mi.set_variant("cuda_rgb")
+mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
 
 def build_model(config: dict, model_path: str, dscene: DynamicScene):

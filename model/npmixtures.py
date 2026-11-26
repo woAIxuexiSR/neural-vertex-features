@@ -4,11 +4,12 @@ import torch
 import torch.nn as nn
 import tinycudann as tcnn
 import numpy as np
+import os
 
 from encoding.hash_grid import HashGrid
 from encoding.vertex_feature import VertexFeature
 
-mi.set_variant("cuda_rgb")
+mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
 encoding_config = {
     "otype": "Composite", 

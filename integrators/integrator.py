@@ -1,12 +1,20 @@
 import mitsuba as mi
 import drjit as dr
 import torch
-import time
 import matplotlib.pyplot as plt
+import os
 
 from integrators.lhs_rhs import *
 
-mi.set_variant("cuda_rgb")
+
+mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
+
+
+def sync_drjit():
+    sync = getattr(dr, "sync_device", None)
+    if sync is None:
+        sync = dr.sync_thread
+    sync()
 
 
 class LHSIntegrator(mi.SamplingIntegrator):
@@ -21,7 +29,7 @@ class LHSIntegrator(mi.SamplingIntegrator):
         self,
         scene: mi.Scene,
         sampler: mi.Sampler,
-        ray: mi.RayDifferential3f,
+        ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
     ) -> tuple[mi.Color3f, bool, list[float]]:
@@ -32,10 +40,8 @@ class LHSIntegrator(mi.SamplingIntegrator):
             ray = mi.Ray3f(ray)
 
             si, throughput, null_face, _ = first_smooth(scene, sampler, ray, active)
-            dr.sync_device()
+            sync_drjit()
             L, _, _, valid = render_lhs(scene, self.v, si, self.model)
-
-        torch.cuda.synchronize()
 
         return L * throughput, valid & ~null_face, []
 
@@ -52,7 +58,7 @@ class RHSIntegrator(mi.SamplingIntegrator):
         self,
         scene: mi.Scene,
         sampler: mi.Sampler,
-        ray: mi.RayDifferential3f,
+        ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
     ) -> tuple[mi.Color3f, bool, list[float]]:
@@ -63,10 +69,8 @@ class RHSIntegrator(mi.SamplingIntegrator):
             ray = mi.Ray3f(ray)
 
             si, throughput, null_face, _ = first_smooth(scene, sampler, ray, active)
-            dr.sync_device()
+            sync_drjit()
             L, _, _, _, valid = render_rhs(scene, self.v, sampler, si, self.model)
-
-        torch.cuda.synchronize()
 
         return L * throughput, valid & ~null_face, []
 
@@ -81,13 +85,13 @@ class PTIntegrator(mi.SamplingIntegrator):
         self,
         scene: mi.Scene,
         sampler: mi.Sampler,
-        ray: mi.RayDifferential3f,
+        ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
     ) -> tuple[mi.Color3f, bool, list[float]]:
 
         ray = mi.Ray3f(ray)
-        si = scene.ray_intersect(ray, active)
+        si = scene.ray_intersect(ray, active_mask(active))
         L, valid = render_pt(scene, sampler, si)
         
         return L, valid, []
@@ -105,7 +109,7 @@ class ErrorIntegrator(mi.SamplingIntegrator):
         self,
         scene: mi.Scene,
         sampler: mi.Sampler,
-        ray: mi.RayDifferential3f,
+        ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
     ) -> tuple[mi.Color3f, bool, list[float]]:
@@ -114,7 +118,7 @@ class ErrorIntegrator(mi.SamplingIntegrator):
         with dr.suspend_grad():
 
             ray = mi.Ray3f(ray)
-            si = scene.ray_intersect(ray, active)
+            si = scene.ray_intersect(ray, active_mask(active))
 
             shape_idx = dr.reinterpret_array_v(mi.Int, dr.reinterpret_array_v(mi.UInt, si.shape)).torch()
             prim_idx = dr.reinterpret_array_v(mi.Int, si.prim_index).torch()
@@ -133,7 +137,7 @@ class ErrorIntegrator(mi.SamplingIntegrator):
 
         result = mi.Color3f(colors)
 
-        bsdf: mi.BSDF = si.bsdf(ray)
+        bsdf: mi.BSDF = si.bsdf()
         Le = si.emitter(scene).eval(si)
         not_emitter = dr.eq(Le, mi.Color3f(0.0))
         valid = si.is_valid() & mi.has_flag(bsdf.flags(), mi.BSDFFlags.Smooth) & \
@@ -156,7 +160,7 @@ class LevelIntegrator(mi.SamplingIntegrator):
         self,
         scene: mi.Scene,
         sampler: mi.Sampler,
-        ray: mi.RayDifferential3f,
+        ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
     ) -> tuple[mi.Color3f, bool, list[float]]:
@@ -165,7 +169,7 @@ class LevelIntegrator(mi.SamplingIntegrator):
         with dr.suspend_grad():
 
             ray = mi.Ray3f(ray)
-            si = scene.ray_intersect(ray, active)
+            si = scene.ray_intersect(ray, active_mask(active))
 
             shape_idx = dr.reinterpret_array_v(mi.Int, dr.reinterpret_array_v(mi.UInt, si.shape)).torch()
             prim_idx = dr.reinterpret_array_v(mi.Int, si.prim_index).torch()
@@ -185,7 +189,7 @@ class LevelIntegrator(mi.SamplingIntegrator):
 
         result = mi.Color3f(colors)
 
-        bsdf: mi.BSDF = si.bsdf(ray)
+        bsdf: mi.BSDF = si.bsdf()
         Le = si.emitter(scene).eval(si)
         not_emitter = dr.eq(Le, mi.Color3f(0.0))
         valid = si.is_valid() & mi.has_flag(bsdf.flags(), mi.BSDFFlags.Smooth) & \

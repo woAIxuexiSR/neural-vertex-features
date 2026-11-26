@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import tinycudann as tcnn
 import numpy as np
+import os
 
 from encoding.frequency import Frequency
 from encoding.dense_grid import DenseGrid
@@ -12,7 +13,7 @@ from encoding.compact_hash import CompactHash
 from encoding.vertex_feature import VertexFeature
 from encoding.kplanes import KPlanes
 
-mi.set_variant("cuda_rgb")
+mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
 encoding_config = {
     "otype": "Composite", 

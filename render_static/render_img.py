@@ -3,12 +3,13 @@ import drjit as dr
 import numpy as np
 import json
 import argparse
+import os
 
 from dscene.dscene import DynamicScene
 from integrators.integrator import *
 from model.helper import *
 
-mi.set_variant("cuda_rgb")
+mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
 
 if __name__ == "__main__":
