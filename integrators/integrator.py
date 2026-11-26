@@ -39,9 +39,11 @@ class LHSIntegrator(mi.SamplingIntegrator):
 
             ray = mi.Ray3f(ray)
 
-            si, throughput, null_face, _ = first_smooth(scene, sampler, ray, active)
+            si, buv, throughput, null_face, _ = first_smooth(
+                scene, sampler, ray, active)
             sync_drjit()
-            L, _, _, valid = render_lhs(scene, self.v, si, self.model)
+            L, _, _, valid = render_lhs(
+                scene, self.v, si, buv, self.model)
 
         return L * throughput, valid & ~null_face, []
 
@@ -68,9 +70,11 @@ class RHSIntegrator(mi.SamplingIntegrator):
 
             ray = mi.Ray3f(ray)
 
-            si, throughput, null_face, _ = first_smooth(scene, sampler, ray, active)
+            si, buv, throughput, null_face, _ = first_smooth(
+                scene, sampler, ray, active)
             sync_drjit()
-            L, _, _, _, valid = render_rhs(scene, self.v, sampler, si, self.model)
+            L, _, _, _, valid = render_rhs(
+                scene, self.v, sampler, si, buv, self.model)
 
         return L * throughput, valid & ~null_face, []
 

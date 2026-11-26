@@ -3,11 +3,12 @@ import drjit as dr
 import torch
 import torch.nn as nn
 import numpy as np
+import os
 
 from dscene.sample import valid_shape
 from tqdm import tqdm
 
-mi.set_variant("cuda_rgb")
+mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
 def extract_data(scene: mi.Scene, params: mi.SceneParameters):
 
@@ -26,13 +27,13 @@ def extract_data(scene: mi.Scene, params: mi.SceneParameters):
     for i, [shape_id, shape_ptr, idx] in enumerate(sorted(shape_ids, key=lambda x: x[0])):
         if valid_shape(shape_ptr):
 
-            shape_vertices = params[str(shape_id) + ".vertex_positions"].numpy().reshape((-1, 3)).astype(np.float64)
+            shape_vertices = params[str(shape_id) + ".positions"].numpy().reshape((-1, 3)).astype(np.float64)
             shape_faces = params[str(shape_id) + ".faces"].numpy().reshape((-1, 3))
             shape_faces_ref = np.ones(shape_faces.shape[0], dtype=np.int32) * idx
-            shape_normals = params[str(shape_id) + ".vertex_normals"].numpy().reshape((-1, 3)).astype(np.float64)
+            shape_normals = params[str(shape_id) + ".normals"].numpy().reshape((-1, 3)).astype(np.float64)
             if shape_normals.shape[0] == 0:
                 shape_normals = np.zeros((shape_vertices.shape[0], 3), dtype=np.float64)
-            shape_texcoords = params[str(shape_id) + ".vertex_texcoords"].numpy().reshape((-1, 2)).astype(np.float64)
+            shape_texcoords = params[str(shape_id) + ".texcoords"].numpy().reshape((-1, 2)).astype(np.float64)
             if shape_texcoords.shape[0] == 0:
                 shape_texcoords = np.zeros((shape_vertices.shape[0], 2), dtype=np.float64)
             vertices.append(shape_vertices)
@@ -88,7 +89,6 @@ def sample_triangle(
     ps.p = mi.Point3f(torch.sum(vertices * bary_coords.unsqueeze(2), dim=1).to(torch.float32))
     ps.time = mi.Float(0)
     ps.delta = mi.Bool(False)
-    ps.buv = mi.Point2f(bary_coords[:, 1:].to(torch.float32))
 
     ps.uv = mi.Point2f(torch.sum(texcoords * bary_coords.unsqueeze(2), dim=1).to(torch.float32))
 
@@ -101,7 +101,7 @@ def sample_triangle(
 
     ps.n = mi.Vector3f(normal.to(torch.float32))
 
-    return ps
+    return ps, bary_coords[:, 1:].to(torch.float32)
 
 
 def vertex_index(i, j, k):
@@ -217,7 +217,7 @@ class VertexFeature(nn.Module):
 
         shape_idx = self.faces_ref[fidx]
         vertices_idx = self.voffsets[shape_idx] + self.faces[fidx]
-        ps: mi.PositionSample3f = sample_triangle(
+        ps, buv = sample_triangle(
             self.vertices[vertices_idx],
             self.normals[vertices_idx],
             self.texcoords[vertices_idx],
@@ -225,12 +225,10 @@ class VertexFeature(nn.Module):
         )
         prim_idx = fidx - self.foffsets[shape_idx]
         ps.pdf = mi.Float(1.0)
-        ps.pidx = mi.Int(prim_idx)
         
         si: mi.SurfaceInteraction3f = mi.SurfaceInteraction3f(ps, dr.zeros(mi.Color0f))
         si.shape = dr.gather(mi.ShapePtr, self.scene.shapes_dr(), mi.Int(self.idx_map[shape_idx]))
-        si.prim_index = ps.pidx
-        si.buv = ps.buv
+        si.prim_index = mi.UInt32(prim_idx)
         si.t = mi.Float(0)
 
         active_two_sided = mi.has_flag(si.bsdf().flags(), mi.BSDFFlags.BackSide)
@@ -239,7 +237,7 @@ class VertexFeature(nn.Module):
             mi.warp.square_to_uniform_sphere(sample3),
             mi.warp.square_to_uniform_hemisphere(sample3),
         )
-        return fidx, sample_pdf, si
+        return fidx, sample_pdf, si, mi.Point2f(buv)
     
 
     # shape_idx: [N], face_idx: [N], buv: [N, 2]
@@ -266,7 +264,7 @@ class VertexFeature(nn.Module):
         feature_idx[fidx >= 0] = (self.vcnt + self.virtual_offsets[face_idx].view(-1, 1) + fidx)[fidx >= 0]
 
         return feature_idx, uv
-    
+
     def finish_subdivide(self):
         v_vert = (self.subdivide_level + 2) * (self.subdivide_level + 3) // 2 - 3
         return (v_vert.sum() / self.vcnt > 0.5)
@@ -323,19 +321,21 @@ class VertexFeature(nn.Module):
             self.virtual_offsets = offsets.cuda()
 
 
-    def forward(self, si):
+    def forward(self, si, buv):
 
         with dr.suspend_grad():
             shape_idx = dr.reinterpret_array_v(mi.Int, dr.reinterpret_array_v(mi.UInt, si.shape)).torch()
             prim_idx = dr.reinterpret_array_v(mi.Int, si.prim_index).torch()
-            buv = si.buv.torch()
+            buv = buv.torch()
             buv[:, 0] = torch.clamp(buv[:, 0], min=0, max=1)
-            buv[:, 1] = torch.clamp(buv[:, 1], min=torch.zeros_like(buv[:, 1]), max=1 - buv[:, 0])
-
+            buv[:, 1] = torch.clamp(
+                buv[:, 1],
+                min=torch.zeros_like(buv[:, 1]),
+                max=1 - buv[:, 0],
+            )
             mask = si.is_valid().torch().to(torch.bool)
             if mask.shape[0] != shape_idx.shape[0]:
                 mask = torch.ones(shape_idx.shape[0], dtype=torch.bool, device=mask.device)
-            # mask = mask & (buv.sum(dim=1) <= 1)
             shape_idx[~mask] = 0
 
         face_idx = self.foffsets[shape_idx] + prim_idx

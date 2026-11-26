@@ -130,7 +130,7 @@ class DModel(nn.Module):
         self.mlp_input_dims = self.encoding_dim + self.encoding.n_output_dims + self.vvmlp_output_dims
         self.mlp = tcnn.Network(self.mlp_input_dims, 3, network_config)
         
-    def forward(self, si, vars: np.ndarray):
+    def forward(self, si, vars: np.ndarray, buv):
 
         with dr.suspend_grad():
             pos, dirs, normals, albedo = extract_input(si)
@@ -148,7 +148,7 @@ class DModel(nn.Module):
             wi = (nn.functional.normalize(wi, dim=1) + 1) * 0.5
             n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
 
-        e = self.spatial_encoding(si)
+        e = self.spatial_encoding(si, buv)
 
         var_num = self.var_num
         x = torch.zeros((pos.shape[0], 3 * var_num * 2), device="cuda")

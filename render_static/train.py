@@ -106,13 +106,16 @@ def train(dscene, model, config, out_dir):
         l_sampler.seed(step, batch_size)
         r_sampler.seed(step, batch_size * M)
 
-        face_idx, sample_pdf, si_lhs = model.spatial_encoding.sample_si(
+        face_idx, sample_pdf, si_lhs, buv_lhs = model.spatial_encoding.sample_si(
             l_sampler.next_1d(), l_sampler.next_2d(), l_sampler.next_2d()
         )
         si_rhs = dr.gather(mi.SurfaceInteraction3f, si_lhs, indices)
+        buv_rhs = dr.gather(mi.Point2f, buv_lhs, indices)
 
-        _, Le_lhs, out_lhs, valid_lhs = render_lhs(scene, None, si_lhs, model)
-        L_rhs, _, _, _, _ = render_rhs(scene, None, r_sampler, si_rhs, model)
+        _, Le_lhs, out_lhs, valid_lhs = render_lhs(
+            scene, None, si_lhs, buv_lhs, model)
+        L_rhs, _, _, _, _ = render_rhs(
+            scene, None, r_sampler, si_rhs, buv_rhs, model)
 
         valid_lhs = valid_lhs.torch().bool()
         out_lhs[~valid_lhs] = 0.0
@@ -228,7 +231,7 @@ if __name__ == "__main__":
 
     # prepare scene
 
-    scene = mi.load_file(config["scene"])
+    scene = mi.load_file(config["scene"], optimize=False)
     dscene = DynamicScene(scene)
 
     # prepare model

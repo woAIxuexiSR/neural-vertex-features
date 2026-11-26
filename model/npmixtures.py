@@ -84,7 +84,7 @@ class NPMixtures(nn.Module):
             nn.Linear(self.n_neurons, self.n_output_dims)
         )
 
-    def forward(self, si, vars: np.ndarray):
+    def forward(self, si, vars: np.ndarray, buv):
 
         with dr.suspend_grad():
             pos = si.p
@@ -110,7 +110,7 @@ class NPMixtures(nn.Module):
             pos = ((pos - self.bb_min) / (self.bb_max - self.bb_min)).torch()
             x = self.spatial_encoding(pos)
         elif self.encoding_type == "vertex":
-            x = self.spatial_encoding(si)
+            x = self.spatial_encoding(si, buv)
 
         e = self.encoding(torch.cat([wi, n, f_d], dim=1)).to(torch.float32)
         x = torch.cat([x, e], dim=1)

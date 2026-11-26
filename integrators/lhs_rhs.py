@@ -12,18 +12,32 @@ def active_mask(value):
     return bool(value) if mi.variant().startswith("scalar") else value
 
 
+def ray_intersect_with_buv(scene, ray, active=True):
+    active = active_mask(active)
+    pi = scene.ray_intersect_preliminary(ray, active=active)
+    si = scene.compute_surface_interaction(ray, pi, active=active)
+    return si, pi.prim_uv
+
+
 @dr.syntax
 def first_smooth(
     scene: mi.Scene,
     sampler: mi.Sampler,
     ray: mi.Ray3f,
     active: bool = True
-) -> tuple[mi.SurfaceInteraction3f, mi.Color3f, bool]:
+) -> tuple[
+    mi.SurfaceInteraction3f,
+    mi.Point2f,
+    mi.Color3f,
+    mi.Bool,
+    mi.Bool,
+]:
 
     with dr.suspend_grad():
 
         ray = mi.Ray3f(ray)
         final_si: mi.SurfaceInteraction3f = dr.zeros(mi.SurfaceInteraction3f)
+        final_buv: mi.Point2f = dr.zeros(mi.Point2f)
         active = mi.Bool(active)
         throughput = mi.Color3f(1.0)
         spec_mask = mi.Bool(False)
@@ -36,9 +50,10 @@ def first_smooth(
 
         while active & (depth < max_depth):
 
-            si = scene.ray_intersect(ray, active_mask(active))
+            si, buv = ray_intersect_with_buv(scene, ray, active)
             bsdf: mi.BSDF = si.bsdf()
             final_si[active] = si
+            final_buv[active] = buv
 
             spec_mask |= mi.has_flag(bsdf.flags(), mi.BSDFFlags.Delta) & mi.has_flag(
                 bsdf.flags(), mi.BSDFFlags.BackSide)
@@ -67,10 +82,16 @@ def first_smooth(
             throughput *= dr.select(active, bsdf_weight, mi.Color3f(1.0))
             depth += mi.UInt32(si.is_valid())
 
-    return final_si, throughput, null_face, spec_mask
+    return final_si, final_buv, throughput, null_face, spec_mask
 
 
-def render_lhs(scene: mi.Scene, v: np.ndarray, si: mi.SurfaceInteraction3f, model):
+def render_lhs(
+    scene: mi.Scene,
+    v: np.ndarray,
+    si: mi.SurfaceInteraction3f,
+    buv: mi.Point2f,
+    model,
+):
 
     with dr.suspend_grad():
 
@@ -80,7 +101,7 @@ def render_lhs(scene: mi.Scene, v: np.ndarray, si: mi.SurfaceInteraction3f, mode
             si.wi.z < 0
         ))
         
-        out = model(si, v)
+        out = model(si, v, buv)
 
         not_emitter = dr.eq(Le, mi.Color3f(0.0))
         active_nr = valid & not_emitter.x & not_emitter.y & not_emitter.z
@@ -96,7 +117,14 @@ def render_lhs(scene: mi.Scene, v: np.ndarray, si: mi.SurfaceInteraction3f, mode
     return L, Le, out, active_nr
 
 
-def render_rhs(scene: mi.Scene, v: np.ndarray, sampler: mi.Sampler, si: mi.SurfaceInteraction3f, model):
+def render_rhs(
+    scene: mi.Scene,
+    v: np.ndarray,
+    sampler: mi.Sampler,
+    si: mi.SurfaceInteraction3f,
+    buv: mi.Point2f,
+    model,
+):
 
     si: mi.SurfaceInteraction3f = mi.SurfaceInteraction3f(si)
     ray: mi.Ray3f = mi.Ray3f(si.p, si.to_world(si.wi))
@@ -194,7 +222,7 @@ def render_rhs(scene: mi.Scene, v: np.ndarray, sampler: mi.Sampler, si: mi.Surfa
 
     active = active_next
 
-    si = scene.ray_intersect(ray, active_mask(active))
+    si, buv = ray_intersect_with_buv(scene, ray, active)
 
     mis_weight = dr.select(
         prev_bsdf_delta, mi.Float(1.0), mi.Float(0.0))
@@ -210,7 +238,8 @@ def render_rhs(scene: mi.Scene, v: np.ndarray, sampler: mi.Sampler, si: mi.Surfa
         dr.select(prev_bsdf_pdf > 0, prev_bsdf_pdf / (prev_bsdf_pdf + em_pdf), 0))
     mis_weight = dr.select(prev_bsdf_delta, mi.Float(1.0), mis_bsdf)
 
-    si, throughput2, null_face, _ = first_smooth(scene, sampler, ray, active)
+    si, buv, throughput2, null_face, _ = first_smooth(
+        scene, sampler, ray, active)
     throughput *= throughput2
 
     result = dr.fma(
@@ -224,7 +253,7 @@ def render_rhs(scene: mi.Scene, v: np.ndarray, sampler: mi.Sampler, si: mi.Surfa
     active_nr = active & ~null_face & si.is_valid(
     ) & not_emitter.x & not_emitter.y & not_emitter.z
 
-    out = model(si, v)
+    out = model(si, v, buv)
 
     Le = mi.Color3f(result)
     out_mi = mi.Color3f(
