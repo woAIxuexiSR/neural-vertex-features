@@ -1,3 +1,4 @@
+import torch
 import mitsuba as mi
 import drjit as dr
 import matplotlib.pyplot as plt
@@ -7,8 +8,13 @@ import os
 import gc
 import json
 import argparse
+import sys
+from pathlib import Path
 
-import torch
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 import torch.nn as nn
 from torch.utils.tensorboard import SummaryWriter
 from torch_scatter import scatter

@@ -1,6 +1,6 @@
+import torch
 import mitsuba as mi
 import drjit as dr
-import torch
 import matplotlib.pyplot as plt
 import os
 
@@ -124,8 +124,9 @@ class ErrorIntegrator(mi.SamplingIntegrator):
             ray = mi.Ray3f(ray)
             si = scene.ray_intersect(ray, active_mask(active))
 
-            shape_idx = dr.reinterpret_array_v(mi.Int, dr.reinterpret_array_v(mi.UInt, si.shape)).torch()
-            prim_idx = dr.reinterpret_array_v(mi.Int, si.prim_index).torch()
+            shape_idx = dr.reinterpret_array(
+                mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
+            prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
         
             face_idx = self.model.foffsets[shape_idx] + prim_idx
             face_idx[face_idx >= self.model.fcnt] = 0
@@ -175,8 +176,9 @@ class LevelIntegrator(mi.SamplingIntegrator):
             ray = mi.Ray3f(ray)
             si = scene.ray_intersect(ray, active_mask(active))
 
-            shape_idx = dr.reinterpret_array_v(mi.Int, dr.reinterpret_array_v(mi.UInt, si.shape)).torch()
-            prim_idx = dr.reinterpret_array_v(mi.Int, si.prim_index).torch()
+            shape_idx = dr.reinterpret_array(
+                mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
+            prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
         
             face_idx = self.model.foffsets[shape_idx] + prim_idx
             face_idx[face_idx >= self.model.fcnt] = 0

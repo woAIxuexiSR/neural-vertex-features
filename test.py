@@ -2,11 +2,11 @@ import argparse
 import json
 import os
 
+import torch
 import drjit as dr
 import imgui
 import mitsuba as mi
 import numpy as np
-import torch
 
 from dscene.dscene import DynamicScene
 from integrators.integrator import LHSIntegrator, LevelIntegrator, RHSIntegrator

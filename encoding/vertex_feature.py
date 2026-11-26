@@ -1,6 +1,6 @@
+import torch
 import mitsuba as mi
 import drjit as dr
-import torch
 import torch.nn as nn
 import numpy as np
 import os
@@ -13,7 +13,8 @@ mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 def extract_data(scene: mi.Scene, params: mi.SceneParameters):
 
     shape_ptrs = scene.shapes_dr()
-    shape_idx = dr.reinterpret_array_v(mi.Int, dr.reinterpret_array_v(mi.UInt, shape_ptrs))
+    shape_idx = dr.reinterpret_array(
+        mi.Int, dr.reinterpret_array(mi.UInt, shape_ptrs))
     shape_ids = [[shape_ptr.id(), shape_ptr, shape_idx[i]] for i, shape_ptr in enumerate(shape_ptrs)]
 
     num_shapes = len(scene.shapes())
@@ -324,8 +325,9 @@ class VertexFeature(nn.Module):
     def forward(self, si, buv):
 
         with dr.suspend_grad():
-            shape_idx = dr.reinterpret_array_v(mi.Int, dr.reinterpret_array_v(mi.UInt, si.shape)).torch()
-            prim_idx = dr.reinterpret_array_v(mi.Int, si.prim_index).torch()
+            shape_idx = dr.reinterpret_array(
+                mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
+            prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
             buv = buv.torch()
             buv[:, 0] = torch.clamp(buv[:, 0], min=0, max=1)
             buv[:, 1] = torch.clamp(

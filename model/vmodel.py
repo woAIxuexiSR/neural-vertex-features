@@ -1,6 +1,6 @@
+import torch
 import mitsuba as mi
 import drjit as dr
-import torch
 import torch.nn as nn
 import tinycudann as tcnn
 import numpy as np

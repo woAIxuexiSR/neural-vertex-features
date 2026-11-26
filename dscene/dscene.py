@@ -1,9 +1,8 @@
+import torch
 import mitsuba as mi
 import drjit as dr
-import torch
 import numpy as np
 import json
-import imgui
 import os
 
 from dscene.camera import FPSCamera, MovingCamera
@@ -334,6 +333,7 @@ class DynamicScene:
         self.v = v
 
     def render_ui(self):
+        import imgui
 
         changed = False
 

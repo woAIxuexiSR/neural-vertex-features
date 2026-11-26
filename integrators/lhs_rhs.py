@@ -1,7 +1,7 @@
+import torch
 import mitsuba as mi
 import drjit as dr
 import numpy as np
-import torch
 import os
 
 
