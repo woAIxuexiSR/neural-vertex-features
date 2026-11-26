@@ -77,7 +77,13 @@ class DModel(nn.Module):
         self.bb_max = dscene.scene.bbox().max
         self.var_num = dscene.var_num
 
-        self.spatial_encoding = VertexFeature(dscene.scene, config["feature_dim"])
+        self.spatial_encoding = VertexFeature(
+            dscene.scene,
+            config["feature_dim"],
+            params=dscene.params,
+            max_subdivide_level=config.get("max_subdivide_level", 5),
+            max_virtual_ratio=config.get("max_virtual_ratio", 0.5),
+        )
         self.encoding_dim = config["feature_dim"]
 
         encoding_config = {"otype": "Composite", "nested": []}

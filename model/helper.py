@@ -43,20 +43,17 @@ def get_model(name, path, *args):
         raise ValueError(f"Unknown model type: {name}")
 
     model = model.cuda()
-    if name == "VModel":
-        if path != "":
-            checkpoint = torch.load(path)
-            k = checkpoint["k"]
-            model.spatial_encoding.update(k)
+    if path != "":
+        checkpoint = torch.load(path)
+        if isinstance(checkpoint, dict) and "model" in checkpoint:
+            if checkpoint.get("format_version") != 2:
+                raise RuntimeError(
+                    "This checkpoint uses the legacy non-hierarchical "
+                    "vertex-feature format and cannot be loaded."
+                )
             model.load_state_dict(checkpoint["model"])
-    elif name == "DModel":
-        if path != "":
-            checkpoint = torch.load(path)
-            k = checkpoint["k"]
-            model.spatial_encoding.update(k)
-            model.load_state_dict(checkpoint["model"])
-    else:
-        if path != "":
-            model.load_state_dict(torch.load(path))
+        else:
+            model.load_state_dict(checkpoint)
+        model.spatial_encoding.refresh_runtime_state()
 
     return model

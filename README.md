@@ -118,6 +118,7 @@ python test.py -c pretrained_model/dining-room/dynamic.json -m pretrained_model/
 | `batch_size` | Batch size |
 | `steps` | Number of training steps |
 | `learning_rate` | Learning rate |
+| `loss_interval` | TensorBoard loss logging interval (in steps, default: `500`) |
 | `save_interval` | Model checkpoint interval (in steps) |
 | `model_name` | Checkpoint filename |
 
@@ -127,6 +128,8 @@ python test.py -c pretrained_model/dining-room/dynamic.json -m pretrained_model/
 |---|---|
 | `type` | Model type (`VModel` for static, `DModel` for dynamic) |
 | `feature_dim` | Per-vertex feature dimension |
+| `max_subdivide_level` | Maximum dyadic subdivision level (`2^level` segments per edge, default: `5`) |
+| `max_virtual_ratio` | Virtual-vertex pool size relative to the original vertex count (default: `0.5`) |
 | `n_hidden_layers` | Number of hidden layers |
 | `n_neurons` | Neurons per hidden layer |
 | ... | Additional dynamic-model parameters such as `grid_type_2d`, `n_levels_2d`, `base_resolution_2d`, `per_level_scale_2d`, and `vvmlp_output_dims` |

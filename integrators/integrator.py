@@ -181,10 +181,11 @@ class LevelIntegrator(mi.SamplingIntegrator):
             prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
         
             face_idx = self.model.foffsets[shape_idx] + prim_idx
-            face_idx[face_idx >= self.model.fcnt] = 0
+            invalid = (face_idx < 0) | (face_idx >= self.model.fcnt)
+            face_idx[invalid] = 0
             levels = self.level[face_idx]
 
-            max_level = 40
+            max_level = max(1, self.model.max_subdivide_level)
             level = (levels / max_level).cpu()
 
         colors = torch.stack([
