@@ -18,6 +18,15 @@ def val_to_str(value):
     return "[{:.2f}]".format(value)
 
 
+def vector3_from_torch(value):
+    value = value.reshape(-1, 3).to(dtype=torch.float32)
+    return mi.Vector3f(
+        mi.Float(value[:, 0].contiguous()),
+        mi.Float(value[:, 1].contiguous()),
+        mi.Float(value[:, 2].contiguous()),
+    )
+
+
 class DynamicScene:
     def __init__(self, scene: mi.Scene):
         self.scene: mi.Scene = scene
@@ -307,8 +316,8 @@ class DynamicScene:
         for idx, (shape_names, starts, ends) in self.multi_move_vars.items():
             if not changed: continue
             for i, shape_name in enumerate(shape_names):
-                start = mi.Vector3f(starts[i].unsqueeze(0))
-                end = mi.Vector3f(ends[i].unsqueeze(0))
+                start = vector3_from_torch(starts[i])
+                end = vector3_from_torch(ends[i])
                 c = dr.lerp(start, end, v[idx])
                 if multi_move_states.get(shape_name) is None:
                     multi_move_states[shape_name] = c
@@ -397,8 +406,8 @@ class DynamicScene:
                 self.v[idx] = v
             
             for idx, (shape_names, starts, ends) in self.multi_move_vars.items():
-                start = mi.Vector3f(starts[0].unsqueeze(0))
-                end = mi.Vector3f(ends[0].unsqueeze(0))
+                start = vector3_from_torch(starts[0])
+                end = vector3_from_torch(ends[0])
                 c = dr.lerp(start, end, self.v[idx])
                 param_name = str(shape_names) + " multi-move"
                 imgui.text(param_name + " : " + val_to_str(c))

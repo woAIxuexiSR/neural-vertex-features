@@ -32,7 +32,7 @@ class LHSIntegrator(mi.SamplingIntegrator):
         ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
-    ) -> tuple[mi.Color3f, bool, list[float]]:
+    ) -> tuple[mi.Color3f, mi.Bool]:
 
         self.model.eval()
         with torch.no_grad():
@@ -45,7 +45,7 @@ class LHSIntegrator(mi.SamplingIntegrator):
             L, _, _, valid = render_lhs(
                 scene, self.v, si, buv, self.model)
 
-        return L * throughput, valid & ~null_face, []
+        return L * throughput, valid & ~null_face
 
 
 class RHSIntegrator(mi.SamplingIntegrator):
@@ -63,7 +63,7 @@ class RHSIntegrator(mi.SamplingIntegrator):
         ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
-    ) -> tuple[mi.Color3f, bool, list[float]]:
+    ) -> tuple[mi.Color3f, mi.Bool]:
 
         self.model.eval()
         with torch.no_grad():
@@ -76,7 +76,7 @@ class RHSIntegrator(mi.SamplingIntegrator):
             L, _, _, _, valid = render_rhs(
                 scene, self.v, sampler, si, buv, self.model)
 
-        return L * throughput, valid & ~null_face, []
+        return L * throughput, valid & ~null_face
 
 
 class PTIntegrator(mi.SamplingIntegrator):
@@ -92,13 +92,13 @@ class PTIntegrator(mi.SamplingIntegrator):
         ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
-    ) -> tuple[mi.Color3f, bool, list[float]]:
+    ) -> tuple[mi.Color3f, mi.Bool]:
 
         ray = mi.Ray3f(ray)
         si = scene.ray_intersect(ray, active_mask(active))
         L, valid = render_pt(scene, sampler, si)
         
-        return L, valid, []
+        return L, valid
 
 
 class ErrorIntegrator(mi.SamplingIntegrator):
@@ -116,7 +116,7 @@ class ErrorIntegrator(mi.SamplingIntegrator):
         ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
-    ) -> tuple[mi.Color3f, bool, list[float]]:
+    ) -> tuple[mi.Color3f, mi.Bool]:
 
         self.model.eval()
         with dr.suspend_grad():
@@ -144,13 +144,13 @@ class ErrorIntegrator(mi.SamplingIntegrator):
 
         bsdf: mi.BSDF = si.bsdf()
         Le = si.emitter(scene).eval(si)
-        not_emitter = dr.eq(Le, mi.Color3f(0.0))
+        not_emitter = (Le.x == 0.0) & (Le.y == 0.0) & (Le.z == 0.0)
         valid = si.is_valid() & mi.has_flag(bsdf.flags(), mi.BSDFFlags.Smooth) & \
-            not_emitter.x & not_emitter.y & not_emitter.z
+            not_emitter
         
         result[~valid] = mi.Color3f(0.0)
 
-        return result, valid, []
+        return result, valid
 
 
 class LevelIntegrator(mi.SamplingIntegrator):
@@ -168,7 +168,7 @@ class LevelIntegrator(mi.SamplingIntegrator):
         ray: mi.Ray3f,
         medium: mi.Medium = None,
         active: bool = True
-    ) -> tuple[mi.Color3f, bool, list[float]]:
+    ) -> tuple[mi.Color3f, mi.Bool]:
 
         self.model.eval()
         with dr.suspend_grad():
@@ -197,10 +197,10 @@ class LevelIntegrator(mi.SamplingIntegrator):
 
         bsdf: mi.BSDF = si.bsdf()
         Le = si.emitter(scene).eval(si)
-        not_emitter = dr.eq(Le, mi.Color3f(0.0))
+        not_emitter = (Le.x == 0.0) & (Le.y == 0.0) & (Le.z == 0.0)
         valid = si.is_valid() & mi.has_flag(bsdf.flags(), mi.BSDFFlags.Smooth) & \
-            not_emitter.x & not_emitter.y & not_emitter.z
+            not_emitter
         
         result[~valid] = mi.Color3f(0.0)
 
-        return result, valid, []
+        return result, valid

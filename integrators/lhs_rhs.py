@@ -143,8 +143,8 @@ def render_lhs(
         
         out = model(si, v, buv)
 
-        not_emitter = dr.eq(Le, mi.Color3f(0.0))
-        active_nr = valid & not_emitter.x & not_emitter.y & not_emitter.z
+        not_emitter = (Le.x == 0.0) & (Le.y == 0.0) & (Le.z == 0.0)
+        active_nr = valid & not_emitter
 
         out_mi = mi.Color3f(
             mi.Float(out[:, 0].contiguous()),
@@ -288,10 +288,13 @@ def render_rhs(
         result
     )
 
-    not_emitter = dr.eq(si.emitter(scene).eval(si), mi.Color3f(0.0))
-    # active_nr = active & si.is_valid() & not_emitter.x & not_emitter.y & not_emitter.z
-    active_nr = active & ~null_face & si.is_valid(
-    ) & not_emitter.x & not_emitter.y & not_emitter.z
+    emission = si.emitter(scene).eval(si)
+    not_emitter = (
+        (emission.x == 0.0)
+        & (emission.y == 0.0)
+        & (emission.z == 0.0)
+    )
+    active_nr = active & ~null_face & si.is_valid() & not_emitter
 
     out = model(si, v, buv)
 

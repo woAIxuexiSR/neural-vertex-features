@@ -26,6 +26,20 @@ def point2_to_torch(value, expected_count=None):
     return value.contiguous()
 
 
+def mitsuba_array_from_torch(array_type, value, channel_count):
+    if value.ndim == 1:
+        value = value.unsqueeze(0)
+    if value.ndim != 2 or value.shape[1] != channel_count:
+        raise ValueError(
+            f"Expected Torch samples with shape [N, {channel_count}], "
+            f"got {tuple(value.shape)}"
+        )
+    value = value.to(dtype=torch.float32)
+    return array_type(
+        *(mi.Float(value[:, i].contiguous()) for i in range(channel_count))
+    )
+
+
 def extract_data(scene: mi.Scene, params: mi.SceneParameters):
 
     shape_ptrs = scene.shapes_dr()
@@ -114,11 +128,13 @@ def sample_triangle(
     bary_coords = torch.stack([1 - u - v, u, v], dim=1)
 
     ps = dr.zeros(mi.PositionSample3f, sample.shape[0])
-    ps.p = mi.Point3f(torch.sum(vertices * bary_coords.unsqueeze(2), dim=1).to(torch.float32))
+    position = torch.sum(vertices * bary_coords.unsqueeze(2), dim=1)
+    ps.p = mitsuba_array_from_torch(mi.Point3f, position, 3)
     ps.time = mi.Float(0)
     ps.delta = mi.Bool(False)
 
-    ps.uv = mi.Point2f(torch.sum(texcoords * bary_coords.unsqueeze(2), dim=1).to(torch.float32))
+    uv = torch.sum(texcoords * bary_coords.unsqueeze(2), dim=1)
+    ps.uv = mitsuba_array_from_torch(mi.Point2f, uv, 2)
 
     normal = torch.sum(normals * bary_coords.unsqueeze(2), dim=1)
     mask = torch.norm(normal, dim=1) > 0
@@ -127,7 +143,7 @@ def sample_triangle(
     normal[torch.norm(normal, dim=1) < 1e-5] = 1
     normal = normal / torch.norm(normal, dim=1, keepdim=True)
 
-    ps.n = mi.Vector3f(normal.to(torch.float32))
+    ps.n = mitsuba_array_from_torch(mi.Vector3f, normal, 3)
 
     return ps, bary_coords[:, 1:].to(torch.float32)
 
@@ -265,7 +281,9 @@ class VertexFeature(nn.Module):
             mi.warp.square_to_uniform_sphere(sample3),
             mi.warp.square_to_uniform_hemisphere(sample3),
         )
-        return fidx, sample_pdf, si, mi.Point2f(buv)
+        return fidx, sample_pdf, si, mitsuba_array_from_torch(
+            mi.Point2f, buv, 2
+        )
     
 
     # shape_idx: [N], face_idx: [N], buv: [N, 2]
