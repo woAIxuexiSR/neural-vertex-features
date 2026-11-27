@@ -46,7 +46,7 @@ def render_img(dscene, model, path, v):
     img = mi.Bitmap(img)
     img.write(path)
 
-def train(dscene, model, config, out_dir, profile_steps=0):
+def train(dscene, model, config, out_dir, cv, profile_steps=0):
     M = config["rhs_samples"]
     batch_size = config["batch_size"]
     schedule_steps = config["steps"]
@@ -56,16 +56,11 @@ def train(dscene, model, config, out_dir, profile_steps=0):
         else schedule_steps
     )
     lr = config["learning_rate"]
-    loss_interval = config.get("loss_interval", 500)
     save_interval = config["save_interval"]
 
     subdivide_start = schedule_steps // 40
+    subdivide_interval = schedule_steps // 20
     subdivide_end = schedule_steps * 3 // 20
-    subdivide_interval = max(
-        1,
-        (subdivide_end - subdivide_start)
-        // max(1, model.spatial_encoding.max_subdivide_level),
-    )
     rhs_update_interval = schedule_steps // 6
     lr_update_interval = schedule_steps // 3
 
@@ -104,11 +99,11 @@ def train(dscene, model, config, out_dir, profile_steps=0):
 
         with timer("scene.update"):
             with timer("scene.animate"):
-                geometry_updates = dscene.update(v)
+                dscene.update(v)
             scene = dscene.scene
             with timer("scene.vertex_data"):
                 model.spatial_encoding.update_data(
-                    dscene.params, geometry_updates)
+                    scene, mi.traverse(scene))
 
         with timer("sample.surface"):
             optimizer.zero_grad(set_to_none=True)
@@ -172,40 +167,33 @@ def train(dscene, model, config, out_dir, profile_steps=0):
                     square_diff, face_idx.to(torch.int64), dim=0, dim_size=fcnt, reduce="mean")
                 subdivide_surface_var += surface_var.cpu().numpy()
 
-                subdivide_due = (
-                    (step - subdivide_start) % subdivide_interval
-                    == subdivide_interval - 1
-                )
-                if subdivide_due and model.spatial_encoding.finish_subdivide():
+                if step % subdivide_interval == subdivide_interval - 1 and model.spatial_encoding.finish_subdivide():
                     print("Finish subdivide ", step)
-                elif subdivide_due:
+                elif step % subdivide_interval == subdivide_interval - 1:
                     value = subdivide_surface_loss.copy()
                     value_mean = value.mean()
                     value_std = value.std()
-                    refinement_priority = np.zeros_like(
-                        value, dtype=np.int32)
+                    new_level = np.zeros_like(value, dtype=np.int32)
                     mask = (value > value_mean + 2 * value_std)
-                    refinement_priority[mask] = np.floor(
-                        (value - value_mean) / value_std - 1
-                    )[mask]
-                    refinement_priority = np.maximum(
-                        refinement_priority, 0)
-                    model.spatial_encoding.update(
-                        torch.from_numpy(refinement_priority).cuda())
+                    new_level[mask] = np.floor((value - value_mean) / value_std - 1)[mask]
+                    new_level = np.maximum(new_level, 0)
+                    model.spatial_encoding.update(torch.from_numpy(new_level).cuda())
 
                     subdivide_surface_loss = np.zeros(fcnt, dtype=np.float32)
                     subdivide_surface_var = np.zeros(fcnt, dtype=np.float32)
-
-        if step % loss_interval == loss_interval - 1:
-            writer.add_scalar("loss", batch_loss / loss_interval, step)
-            batch_loss = 0
+                    optimizer = torch.optim.Adam(
+                        model.parameters(), lr=current_lr)
 
         if step % save_interval == save_interval - 1:
+            writer.add_scalar("loss", batch_loss / save_interval, step)
+            batch_loss = 0
             checkpoint = {
                 "model": model.state_dict(),
-                "format_version": 2,
+                "k": model.spatial_encoding.subdivide_level
             }
             torch.save(checkpoint, out_dir + "/" + config["model_name"])
+            name = config["model_name"].split(".")[0]
+            render_img(dscene, model, out_dir + "/{}_{}.exr".format(name, step), cv)
 
         if config.get("use_adaptive_rhs", False) and step > subdivide_end and step % rhs_update_interval == rhs_update_interval - 1:
             M = M * 2
@@ -250,7 +238,8 @@ if __name__ == "__main__":
         )
 
     out_dir = "result/" + config["output"]
-    os.makedirs(out_dir, exist_ok=True)
+    if not os.path.exists(out_dir):
+        os.mkdir(out_dir)
 
     # prepare scene
 
@@ -268,5 +257,6 @@ if __name__ == "__main__":
         model,
         config["train"],
         out_dir,
+        np.array(config["v"]),
         profile_steps=args.profile_steps,
     )

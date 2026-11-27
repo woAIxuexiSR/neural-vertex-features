@@ -256,12 +256,10 @@ class DynamicScene:
             shape_name,
             self._transform_obj_positions(shape_name, T),
         )
-        return self.position_keys[shape_name]
 
     # v : list of [0, 1] that represents the progress of each animation
     def update(self, v: np.ndarray, changed=True):
         opaque_v = opaque_animation_values(v)
-        geometry_updates = {}
 
         # update common states
         common_states = {}
@@ -274,8 +272,6 @@ class DynamicScene:
                 common_states[param_name] += c
         for param_name, c in common_states.items():
             self.params[param_name] = c
-            if param_name.endswith((".positions", ".vertex_positions")):
-                geometry_updates[param_name] = True
 
         # update translate
         translate_states = {}
@@ -290,8 +286,7 @@ class DynamicScene:
         for shape_name, c in translate_states.items():
             if self.is_obj[shape_name]:
                 T = mi.Transform4f.translate(c)
-                key = self.apply_obj_transformation(shape_name, T)
-                geometry_updates.setdefault(key, False)
+                self.apply_obj_transformation(shape_name, T)
             else:
                 transform_key = self._parameter_key(shape_name + ".to_world")
                 mat = self.params[transform_key].matrix
@@ -306,8 +301,7 @@ class DynamicScene:
                 translation) @ mi.Transform4f.rotate(axis, c) @ mi.Transform4f.translate(-translation)
             for shape_name in shape_names:
                 if self.is_obj[shape_name]:
-                    key = self.apply_obj_transformation(shape_name, T)
-                    geometry_updates.setdefault(key, False)
+                    self.apply_obj_transformation(shape_name, T)
                 else:
                     transform_key = self._parameter_key(shape_name + ".to_world")
                     self.params[transform_key] = T
@@ -319,8 +313,7 @@ class DynamicScene:
             for shape_name in shape_names:
                 if self.is_obj[shape_name]:
                     T = mi.Transform4f.scale(c)
-                    key = self.apply_obj_transformation(shape_name, T)
-                    geometry_updates[key] = True
+                    self.apply_obj_transformation(shape_name, T)
                 else:
                     transform_key = self._parameter_key(shape_name + ".to_world")
                     mat = self.params[transform_key]
@@ -348,8 +341,7 @@ class DynamicScene:
         for shape_name, c in multi_move_states.items():
             if self.is_obj[shape_name]:
                 T = mi.Transform4f.translate(c)
-                key = self.apply_obj_transformation(shape_name, T)
-                geometry_updates.setdefault(key, False)
+                self.apply_obj_transformation(shape_name, T)
             else:
                 transform_key = self._parameter_key(shape_name + ".to_world")
                 mat = self.params[transform_key].matrix
@@ -363,7 +355,6 @@ class DynamicScene:
 
         self.params.update()
         self.v = v
-        return geometry_updates
 
     def render_ui(self):
         import imgui

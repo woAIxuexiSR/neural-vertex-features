@@ -5,9 +5,9 @@ import torch.nn as nn
 import numpy as np
 import os
 from contextlib import nullcontext
-from dataclasses import dataclass
 
 from dscene.sample import valid_shape
+from tqdm import tqdm
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
@@ -41,283 +41,74 @@ def mitsuba_array_from_torch(array_type, value, channel_count):
     )
 
 
-@dataclass(frozen=True)
-class MeshRecord:
-    shape_id: str
-    position_key: str
-    normal_key: str | None
-    texcoord_key: str | None
-    position_start: int
-    position_count: int
-    normal_start: int
-    normal_count: int
-    texcoord_start: int
-    texcoord_count: int
-    face_start: int
-    face_count: int
+def extract_data(scene: mi.Scene, params: mi.SceneParameters):
 
-    @property
-    def position_slice(self):
-        return slice(
-            self.position_start,
-            self.position_start + self.position_count,
-        )
-
-    @property
-    def normal_slice(self):
-        return slice(
-            self.normal_start,
-            self.normal_start + self.normal_count,
-        )
-
-    @property
-    def face_slice(self):
-        return slice(self.face_start, self.face_start + self.face_count)
-
-
-@dataclass
-class MeshData:
-    records: list[MeshRecord]
-    idx_map: torch.Tensor
-    vertices: torch.Tensor
-    faces: torch.Tensor
-    faces_ref: torch.Tensor
-    face_vertices: torch.Tensor
-    normals: torch.Tensor
-    face_normals: torch.Tensor
-    texcoords: torch.Tensor
-    face_texcoords: torch.Tensor
-    voffsets: torch.Tensor
-    foffsets: torch.Tensor
-
-
-def parameter_tensor(params, key, channels, dtype):
-    value = params[key]
-    tensor = value.torch() if hasattr(value, "torch") else torch.as_tensor(value)
-    if tensor.numel() == 0:
-        return tensor.to(dtype=dtype).reshape(0, channels)
-    if tensor.ndim != 2 or tensor.shape[1] != channels:
-        tensor = tensor.reshape(-1, channels)
-    return tensor.to(dtype=dtype).contiguous()
-
-
-def parameter_index(params, key):
-    value = params[key]
-    tensor = value.torch() if hasattr(value, "torch") else torch.as_tensor(value)
-    return tensor.reshape(-1).to(dtype=torch.int64).contiguous()
-
-
-def indexed_faces(
-    params,
-    key,
-    packed_faces,
-    value_count,
-    fallback_faces=None,
-):
-    if packed_faces.numel() == 0:
-        return packed_faces.to(torch.int64)
-
-    if key in params.keys():
-        index = parameter_index(params, key)
-        if index.numel() > 0:
-            max_corner = int(packed_faces.max().item())
-            if index.shape[0] <= max_corner:
-                raise RuntimeError(
-                    f"{key}: index table has {index.shape[0]} entries, "
-                    f"but faces reference packed vertex {max_corner}"
-                )
-            resolved = index[packed_faces.to(torch.int64)]
-            if int(resolved.min().item()) < 0 or int(
-                resolved.max().item()
-            ) >= value_count:
-                raise RuntimeError(
-                    f"{key}: resolved indices fall outside "
-                    f"[0, {value_count})"
-                )
-            return resolved
-
-    max_corner = int(packed_faces.max().item())
-    if max_corner < value_count:
-        return packed_faces.to(torch.int64)
-    if fallback_faces is not None:
-        fallback_faces = fallback_faces.to(torch.int64)
-        if int(fallback_faces.min().item()) >= 0 and int(
-            fallback_faces.max().item()
-        ) < value_count:
-            return fallback_faces
-    raise RuntimeError(
-        f"{key}: {value_count} values cannot cover packed vertex "
-        f"index {max_corner}"
-    )
-
-
-def extract_mesh_data(scene: mi.Scene, params: mi.SceneParameters):
-    if mi.variant().startswith("scalar"):
-        shape_ptrs = scene.shapes()
-        shape_indices = list(range(len(shape_ptrs)))
-    else:
-        shape_ptrs = scene.shapes_dr()
-        shape_idx = dr.reinterpret_array(
-            mi.Int, dr.reinterpret_array(mi.UInt, shape_ptrs))
-        shape_indices = (
-            shape_idx.torch()
-            .reshape(-1)
-            .to(device="cpu", dtype=torch.int64)
-            .tolist()
-        )
-    shape_ids = [
-        (shape_ptr.id(), shape_ptr, shape_indices[i])
-        for i, shape_ptr in enumerate(shape_ptrs)
-    ]
+    shape_ptrs = scene.shapes_dr()
+    shape_idx = dr.reinterpret_array(
+        mi.Int, dr.reinterpret_array(mi.UInt, shape_ptrs))
+    shape_ids = [[shape_ptr.id(), shape_ptr, shape_idx[i]] for i, shape_ptr in enumerate(shape_ptrs)]
     parameter_keys = set(params.keys())
 
     num_shapes = len(scene.shapes())
-    idx_map = torch.zeros(
-        max(num_shapes + 1, max(shape_indices, default=0) + 1),
-        dtype=torch.int32,
-    )
-    for i, index in enumerate(shape_indices):
-        idx_map[index] = i
+    idx_map = torch.zeros(num_shapes + 1, dtype=torch.int32)
+    for i in range(num_shapes):
+        idx_map[shape_idx[i]] = i
 
-    vertices, faces, faces_ref, face_vertices = [], [], [], []
-    normals, face_normals = [], []
-    texcoords, face_texcoords = [], []
-    records = []
-    index_count = idx_map.shape[0]
-    voffsets = np.zeros(index_count, dtype=np.int32)
-    foffsets = np.zeros(index_count, dtype=np.int32)
-    voffset, noffset, toffset, foffset = 0, 0, 0, 0
-    for shape_id, shape_ptr, idx in sorted(shape_ids, key=lambda x: x[0]):
+    vertices, faces, faces_ref, normals, texcoords = [], [], [], [], []
+    voffsets, foffsets = np.zeros(num_shapes + 1, dtype=np.int32), np.zeros(num_shapes + 1, dtype=np.int32)
+    voffset, foffset = 0, 0
+    for i, [shape_id, shape_ptr, idx] in enumerate(sorted(shape_ids, key=lambda x: x[0])):
         if valid_shape(shape_ptr):
+
             shape_name = str(shape_id)
-            position_key = shape_name + ".positions"
-            face_key = shape_name + ".faces"
-            shape_vertices = parameter_tensor(
-                params, position_key, 3, torch.float32)
-            shape_faces = parameter_tensor(
-                params, face_key, 3, torch.int32)
-            shape_position_faces = indexed_faces(
-                params,
-                shape_name + ".position_index",
-                shape_faces,
-                shape_vertices.shape[0],
-            )
-            shape_faces_ref = torch.full(
-                (shape_faces.shape[0],),
-                idx,
-                dtype=torch.int32,
-                device=shape_faces.device,
-            )
+            shape_vertices = params[shape_name + ".positions"].numpy().reshape((-1, 3)).astype(np.float64)
+            shape_faces = params[shape_name + ".faces"].numpy().reshape((-1, 3))
+            shape_faces_ref = np.ones(shape_faces.shape[0], dtype=np.int32) * idx
             normals_key = shape_name + ".normals"
             if normals_key in parameter_keys:
-                shape_normals = parameter_tensor(
-                    params, normals_key, 3, torch.float32)
+                shape_normals = params[normals_key].numpy().reshape((-1, 3)).astype(np.float64)
             else:
-                normals_key = None
-                shape_normals = shape_vertices.new_zeros(
-                    (shape_vertices.shape[0], 3))
+                shape_normals = np.zeros((shape_vertices.shape[0], 3), dtype=np.float64)
             if shape_normals.shape[0] == 0:
-                normals_key = None
-                shape_normals = shape_vertices.new_zeros(
-                    (shape_vertices.shape[0], 3))
-            if normals_key is None:
-                shape_normal_faces = shape_position_faces
-            else:
-                shape_normal_faces = indexed_faces(
-                    params,
-                    shape_name + ".normal_index",
-                    shape_faces,
-                    shape_normals.shape[0],
-                    fallback_faces=shape_position_faces,
-                )
-
+                shape_normals = np.zeros((shape_vertices.shape[0], 3), dtype=np.float64)
             texcoords_key = shape_name + ".texcoords"
             if texcoords_key in parameter_keys:
-                shape_texcoords = parameter_tensor(
-                    params, texcoords_key, 2, torch.float32)
+                shape_texcoords = params[texcoords_key].numpy().reshape((-1, 2)).astype(np.float64)
             else:
-                texcoords_key = None
-                shape_texcoords = shape_vertices.new_zeros(
-                    (shape_vertices.shape[0], 2))
+                shape_texcoords = np.zeros((shape_vertices.shape[0], 2), dtype=np.float64)
             if shape_texcoords.shape[0] == 0:
-                texcoords_key = None
-                shape_texcoords = shape_vertices.new_zeros(
-                    (shape_vertices.shape[0], 2))
-            if texcoords_key is None:
-                shape_texcoord_faces = shape_position_faces
-            else:
-                shape_texcoord_faces = indexed_faces(
-                    params,
-                    shape_name + ".texcoord_index",
-                    shape_faces,
-                    shape_texcoords.shape[0],
-                    fallback_faces=shape_position_faces,
-                )
-
+                shape_texcoords = np.zeros((shape_vertices.shape[0], 2), dtype=np.float64)
             vertices.append(shape_vertices)
-            faces.append(shape_position_faces.to(torch.int32))
+            faces.append(shape_faces)
             faces_ref.append(shape_faces_ref)
-            face_vertices.append(
-                (shape_position_faces + voffset).to(torch.int32))
             normals.append(shape_normals)
-            face_normals.append(
-                (shape_normal_faces + noffset).to(torch.int32))
             texcoords.append(shape_texcoords)
-            face_texcoords.append(
-                (shape_texcoord_faces + toffset).to(torch.int32))
-            records.append(MeshRecord(
-                shape_id=shape_name,
-                position_key=position_key,
-                normal_key=normals_key,
-                texcoord_key=texcoords_key,
-                position_start=voffset,
-                position_count=shape_vertices.shape[0],
-                normal_start=noffset,
-                normal_count=shape_normals.shape[0],
-                texcoord_start=toffset,
-                texcoord_count=shape_texcoords.shape[0],
-                face_start=foffset,
-                face_count=shape_faces.shape[0],
-            ))
 
             voffsets[idx] = voffset
             foffsets[idx] = foffset
             voffset += shape_vertices.shape[0]
-            noffset += shape_normals.shape[0]
-            toffset += shape_texcoords.shape[0]
             foffset += shape_faces.shape[0]
 
         else:
             voffsets[idx] = voffset
             foffsets[idx] = foffset
 
-    if not records:
-        raise RuntimeError("Scene does not contain a valid smooth mesh")
-
-    device = vertices[0].device
-    return MeshData(
-        records=records,
-        idx_map=idx_map.to(device=device),
-        vertices=torch.cat(vertices, dim=0),
-        faces=torch.cat(faces, dim=0),
-        faces_ref=torch.cat(faces_ref, dim=0),
-        face_vertices=torch.cat(face_vertices, dim=0),
-        normals=torch.cat(normals, dim=0),
-        face_normals=torch.cat(face_normals, dim=0),
-        texcoords=torch.cat(texcoords, dim=0),
-        face_texcoords=torch.cat(face_texcoords, dim=0),
-        voffsets=torch.as_tensor(
-            voffsets, dtype=torch.int32, device=device).reshape(-1, 1),
-        foffsets=torch.as_tensor(
-            foffsets, dtype=torch.int32, device=device),
-    )
+    vertices = torch.from_numpy(np.concatenate(vertices, axis=0, dtype=np.float64))
+    faces = torch.from_numpy(np.concatenate(faces, axis=0, dtype=np.int32))
+    faces_ref = torch.from_numpy(np.concatenate(faces_ref, axis=0, dtype=np.int32))
+    normals = torch.from_numpy(np.concatenate(normals, axis=0, dtype=np.float64))
+    texcoords = torch.from_numpy(np.concatenate(texcoords, axis=0, dtype=np.float64))
+    voffsets = torch.tensor(voffsets, dtype=torch.int32).reshape(-1, 1)
+    foffsets = torch.tensor(foffsets, dtype=torch.int32)
+    
+    return idx_map, vertices, faces, faces_ref, normals, texcoords, voffsets, foffsets
 
 
-def compute_faces_area(vertices, face_vertices):
-    face_vertices = face_vertices.to(torch.int64)
-    v0 = vertices[face_vertices[:, 0]]
-    v1 = vertices[face_vertices[:, 1]]
-    v2 = vertices[face_vertices[:, 2]]
+def compute_faces_area(vertices, voffsets, faces, faces_ref):
+    vertices_idx = faces + voffsets[faces_ref]
+    v0 = vertices[vertices_idx[:, 0]]
+    v1 = vertices[vertices_idx[:, 1]]
+    v2 = vertices[vertices_idx[:, 2]]
 
     e0 = v1 - v0
     e1 = v2 - v0
@@ -358,189 +149,76 @@ def sample_triangle(
     return ps, bary_coords[:, 1:].to(torch.float32)
 
 
-def triangular_vertex_count(resolution):
-    return (resolution + 1) * (resolution + 2) // 2
+def vertex_index(i, j, k):
+    return (2 * k.view(-1) + 5 - i) * i // 2 + j
+
+# find index in the subdivided triangle
+# uv: [N, 2], k: [N, 1]
+def get_fidx(uv, k):
+
+    p = uv * (k + 1).view(-1, 1)
+    pi = p.int()
+    pf = p - pi.float()
+
+    mask = pf.sum(dim=1) > 1
+    i1 = vertex_index(pi[:, 0] + 1, pi[:, 1], k)
+    i2 = vertex_index(pi[:, 0], pi[:, 1] + 1, k)
+    i3 = vertex_index(pi[:, 0], pi[:, 1], k)
+    i1[mask] = vertex_index(pi[:, 0], pi[:, 1] + 1, k)[mask]
+    i2[mask] = vertex_index(pi[:, 0] + 1, pi[:, 1], k)[mask]
+    i3[mask] = vertex_index(pi[:, 0] + 1, pi[:, 1] + 1, k)[mask]
+
+    bary_coords = pf
+    bary_coords[mask] = 1 - pf[mask]
+    indices = torch.stack([i3, i1, i2], dim=1).reshape(-1, 3)
+    return indices, bary_coords
 
 
-def triangular_vertex_index(i, j, resolution):
-    return ((2 * resolution + 3 - i) * i) // 2 + j
+def generate_grid(k):
+    i, j = torch.meshgrid(
+        torch.arange(k + 2, device=k.device), 
+        torch.arange(k + 2, device=k.device),
+        indexing='ij'
+    )
+    mask = i + j <= k + 1
 
+    corner_mask = ~(
+        ((i == 0) & (j == 0)) |
+        ((i == 0) & (j == k + 1)) |
+        ((i == k + 1) & (j == 0))
+    )
 
-def build_dyadic_tables(max_level):
-    """Build the newly born vertices and ownership maps for each level."""
-    new_coordinates = {}
-    new_coordinate_indices = {}
-
-    for level in range(1, max_level + 1):
-        resolution = 1 << level
-        coords = [
-            (i, j)
-            for i in range(resolution + 1)
-            for j in range(resolution - i + 1)
-            if (i & 1) or (j & 1)
-        ]
-        new_coordinates[level] = torch.tensor(coords, dtype=torch.int32)
-        new_coordinate_indices[level] = {
-            coord: index for index, coord in enumerate(coords)
-        }
-
-    tables = {}
-    for level in range(1, max_level + 1):
-        resolution = 1 << level
-        count = triangular_vertex_count(resolution)
-        owner_level = torch.empty(count, dtype=torch.int64)
-        owner_local = torch.empty(count, dtype=torch.int64)
-
-        for i in range(resolution + 1):
-            for j in range(resolution - i + 1):
-                index = triangular_vertex_index(i, j, resolution)
-                if i == 0 and j == 0:
-                    owner_level[index] = 0
-                    owner_local[index] = 0
-                    continue
-                if i == resolution and j == 0:
-                    owner_level[index] = 0
-                    owner_local[index] = 1
-                    continue
-                if i == 0 and j == resolution:
-                    owner_level[index] = 0
-                    owner_local[index] = 2
-                    continue
-
-                birth_level = level
-                birth_i, birth_j = i, j
-                while (
-                    birth_level > 1
-                    and (birth_i & 1) == 0
-                    and (birth_j & 1) == 0
-                ):
-                    birth_i //= 2
-                    birth_j //= 2
-                    birth_level -= 1
-
-                owner_level[index] = birth_level
-                owner_local[index] = new_coordinate_indices[birth_level][
-                    (birth_i, birth_j)
-                ]
-
-        tables[level] = (owner_level, owner_local)
-
-    return new_coordinates, tables
+    final_mask = mask & corner_mask
+    coords = torch.stack([i[final_mask], j[final_mask]], dim=-1)
+    return coords
     
 
 class VertexFeature(nn.Module):
     
-    def __init__(
-        self,
-        scene: mi.Scene,
-        feature_dim=8,
-        params: mi.SceneParameters | None = None,
-        max_subdivide_level=5,
-        max_virtual_ratio=0.5,
-    ):
+    def __init__(self, scene: mi.Scene, feature_dim=8):
         
         super().__init__()
-
-        max_subdivide_level = int(max_subdivide_level)
-        max_virtual_ratio = float(max_virtual_ratio)
-        if max_subdivide_level < 0:
-            raise ValueError("max_subdivide_level must be non-negative")
-        if not np.isfinite(max_virtual_ratio) or max_virtual_ratio <= 0:
-            raise ValueError("max_virtual_ratio must be finite and positive")
         
         self.scene: mi.Scene = scene
-        self.params: mi.SceneParameters = (
-            params if params is not None else mi.traverse(scene)
-        )
+        self.params: mi.SceneParameters = mi.traverse(scene)
         self.feature_dim = feature_dim
-        self.max_subdivide_level = max_subdivide_level
 
-        mesh_data = extract_mesh_data(scene, self.params)
-        self.mesh_records = mesh_data.records
-        self.mesh_records_by_position = {
-            record.position_key: record for record in self.mesh_records
-        }
+        idx_map, vertices, faces, faces_ref, normals, texcoords, voffsets, foffsets = extract_data(scene, self.params)
 
-        self.register_buffer(
-            "idx_map", mesh_data.idx_map, persistent=False)
-        self.register_buffer(
-            "vertices", mesh_data.vertices, persistent=False)
-        self.register_buffer(
-            "faces", mesh_data.faces, persistent=False)
-        self.register_buffer(
-            "faces_ref", mesh_data.faces_ref, persistent=False)
-        self.register_buffer(
-            "face_vertices", mesh_data.face_vertices, persistent=False)
-        self.register_buffer(
-            "face_normals", mesh_data.face_normals, persistent=False)
-        self.register_buffer(
-            "face_texcoords", mesh_data.face_texcoords, persistent=False)
-        self.register_buffer(
-            "faces_area",
-            compute_faces_area(
-                mesh_data.vertices, mesh_data.face_vertices),
-            persistent=False,
-        )
-        self.register_buffer(
-            "normals", mesh_data.normals, persistent=False)
-        self.register_buffer(
-            "texcoords", mesh_data.texcoords, persistent=False)
-        self.register_buffer(
-            "voffsets", mesh_data.voffsets, persistent=False)
-        self.register_buffer(
-            "foffsets", mesh_data.foffsets, persistent=False)
-        self.register_buffer(
-            "sample_weight_torch",
-            torch.empty(0, device=self.faces_area.device),
-            persistent=False,
-        )
+        self.idx_map = idx_map.cuda()
+        self.vertices = vertices.cuda()
+        self.faces = faces.cuda()
+        self.faces_ref = faces_ref.cuda()
+        self.faces_area = compute_faces_area(vertices, voffsets, faces, faces_ref).cuda()
+        self.normals = normals.cuda()
+        self.texcoords = texcoords.cuda()
+        self.voffsets = voffsets.cuda()
+        self.foffsets = foffsets.cuda()
 
-        self.vcnt = mesh_data.vertices.shape[0]
-        self.fcnt = mesh_data.faces.shape[0]
-        self.max_virtual_vertices = max(
-            1, int(np.ceil(self.vcnt * max_virtual_ratio))
-        )
-        self.register_buffer(
-            "subdivide_level",
-            torch.zeros(self.fcnt, dtype=torch.int32),
-        )
-        self.register_buffer(
-            "level_offsets",
-            torch.full(
-                (self.fcnt, self.max_subdivide_level),
-                -1,
-                dtype=torch.int32,
-            ),
-        )
-        self.register_buffer(
-            "virtual_used",
-            torch.zeros((), dtype=torch.int64),
-        )
-        self._active_max_level = 0
-
-        new_coordinates, level_tables = build_dyadic_tables(
-            self.max_subdivide_level
-        )
-        self.new_vertex_counts = [0] * (self.max_subdivide_level + 1)
-        for level in range(1, self.max_subdivide_level + 1):
-            coords = new_coordinates[level]
-            owner_level, owner_local = level_tables[level]
-            self.new_vertex_counts[level] = coords.shape[0]
-            self.register_buffer(
-                f"_new_coordinates_{level}",
-                coords,
-                persistent=False,
-            )
-            self.register_buffer(
-                f"_owner_level_{level}",
-                owner_level,
-                persistent=False,
-            )
-            self.register_buffer(
-                f"_owner_local_{level}",
-                owner_local,
-                persistent=False,
-            )
+        self.vcnt = vertices.shape[0]
+        self.fcnt = faces.shape[0]
+        self.subdivide_level = torch.zeros(self.fcnt, dtype=torch.int32).cuda()
+        self.virtual_offsets = torch.zeros(self.fcnt, dtype=torch.int32).cuda()
 
         w_vertex = np.ones(self.fcnt, dtype=np.float32) / self.fcnt
         self.w_area = (self.faces_area / torch.sum(self.faces_area)).cpu().numpy()
@@ -549,20 +227,12 @@ class VertexFeature(nn.Module):
         sample_weight = sample_weight / sample_weight.sum()
         self.set_sample_weight(sample_weight)
 
-        self.n_params = int(
-            np.ceil(
-                (self.vcnt + self.max_virtual_vertices) / 32
-            ) * 32
-        )
+        self.n_params = int(np.ceil(self.vcnt / 32) * 32)
         self.embeddings = nn.Parameter(torch.empty(self.n_params, self.feature_dim))
         torch.nn.init.xavier_uniform_(self.embeddings)
 
     def avg_area(self):
-        resolution = torch.bitwise_left_shift(
-            torch.ones_like(self.subdivide_level),
-            self.subdivide_level,
-        )
-        w_vertices = (resolution + 1) * (resolution + 2) // 2
+        w_vertices = (self.subdivide_level + 2) * (self.subdivide_level + 3) // 2
         avg = self.faces_area / w_vertices
         return avg
 
@@ -573,71 +243,16 @@ class VertexFeature(nn.Module):
             device=self.faces_area.device
         )
 
-    @torch.no_grad()
-    def update_data(
-        self,
-        params: mi.SceneParameters | None = None,
-        dirty_geometry=None,
-    ):
-        if params is not None:
-            self.params = params
-
-        if dirty_geometry is None:
-            updates = {
-                record.position_key: False
-                for record in self.mesh_records
-            }
-        elif hasattr(dirty_geometry, "items"):
-            updates = dirty_geometry
-        else:
-            updates = {key: False for key in dirty_geometry}
-
-        area_changed = False
-        for position_key, update_area in updates.items():
-            record = self.mesh_records_by_position.get(position_key)
-            if record is None:
-                continue
-
-            positions = parameter_tensor(
-                self.params,
-                record.position_key,
-                3,
-                self.vertices.dtype,
-            )
-            if positions.shape[0] != record.position_count:
-                raise RuntimeError(
-                    f"{record.shape_id}: vertex count changed from "
-                    f"{record.position_count} to {positions.shape[0]}"
-                )
-            self.vertices[record.position_slice].copy_(positions)
-
-            if record.normal_key is not None:
-                normals = parameter_tensor(
-                    self.params,
-                    record.normal_key,
-                    3,
-                    self.normals.dtype,
-                )
-                if normals.shape[0] != record.normal_count:
-                    raise RuntimeError(
-                        f"{record.shape_id}: normal count changed from "
-                        f"{record.normal_count} to {normals.shape[0]}"
-                    )
-                self.normals[record.normal_slice].copy_(normals)
-
-            if update_area:
-                face_slice = record.face_slice
-                self.faces_area[face_slice].copy_(compute_faces_area(
-                    self.vertices,
-                    self.face_vertices[face_slice],
-                ))
-                area_changed = True
-
-        if area_changed:
-            self.w_area = (
-                self.faces_area / torch.sum(self.faces_area)
-            ).cpu().numpy()
-            self._update_sampling_weights()
+    def update_data(self, scene: mi.Scene, params: mi.SceneParameters):
+        
+        self.scene = scene
+        self.params = params
+        
+        _, vertices, _, _, normals, texcoords, _, _ = extract_data(scene, params)
+        
+        self.vertices = vertices.cuda()
+        self.normals = normals.cuda()
+        self.texcoords = texcoords.cuda()
     
 
     def sample_si(self, sample1: mi.Float, sample2: mi.Point2f, sample3: mi.Point2f):
@@ -651,10 +266,11 @@ class VertexFeature(nn.Module):
             sample_pdf = self.sample_weight_torch[fidx] / self.faces_area[fidx]
 
         shape_idx = self.faces_ref[fidx]
+        vertices_idx = self.voffsets[shape_idx] + self.faces[fidx]
         ps, buv = sample_triangle(
-            self.vertices[self.face_vertices[fidx].to(torch.int64)],
-            self.normals[self.face_normals[fidx].to(torch.int64)],
-            self.texcoords[self.face_texcoords[fidx].to(torch.int64)],
+            self.vertices[vertices_idx],
+            self.normals[vertices_idx],
+            self.texcoords[vertices_idx],
             point2_to_torch(sample2, fidx.shape[0])
         )
         prim_idx = fidx - self.foffsets[shape_idx]
@@ -676,222 +292,85 @@ class VertexFeature(nn.Module):
         )
     
 
-    def _refined_feature_indices(self, face_idx, buv, level):
-        """Find the three hierarchical vertices enclosing each surface point."""
-        resolution = 1 << level
-        safe_buv = buv.clamp(min=0.0, max=1.0)
-        safe_buv[:, 1] = torch.minimum(
-            safe_buv[:, 1], 1.0 - safe_buv[:, 0])
+    # shape_idx: [N], face_idx: [N], buv: [N, 2]
+    def compute_feature_idx(self, shape_idx, face_idx, buv):
+        vertices_idx = self.voffsets[shape_idx] + self.faces[face_idx]
 
-        p = safe_buv * resolution
-        pi = torch.floor(p).to(torch.int64)
-        pf = p - pi
-        upper = pf.sum(dim=1) > 1.0
+        k = self.subdivide_level[face_idx]
+        fidx, uv = get_fidx(buv, k)
 
-        lower = torch.stack(
-            [
-                pi,
-                pi + pi.new_tensor([1, 0]),
-                pi + pi.new_tensor([0, 1]),
-            ],
-            dim=1,
-        )
-        upper_coords = torch.stack(
-            [
-                pi + pi.new_tensor([1, 1]),
-                pi + pi.new_tensor([0, 1]),
-                pi + pi.new_tensor([1, 0]),
-            ],
-            dim=1,
-        )
-        coords = torch.where(
-            upper.view(-1, 1, 1),
-            upper_coords,
-            lower,
-        )
-        invalid_coords = coords.sum(dim=2) > resolution
-        coords = torch.where(
-            invalid_coords.unsqueeze(2),
-            pi.unsqueeze(1),
-            coords,
-        )
+        feature_idx = torch.zeros_like(vertices_idx, dtype=torch.int32)
+        
+        # real vertex
+        mask0 = (fidx == 0)
+        feature_idx[mask0] = vertices_idx[:, 0].unsqueeze(1).expand(-1, 3)[mask0]
+        mask1 = (fidx == k.view(-1, 1) + 1)
+        feature_idx[mask1] = vertices_idx[:, 2].unsqueeze(1).expand(-1, 3)[mask1]
+        mask2 = (fidx == ((k + 2) * (k + 3) // 2 - 1).view(-1, 1))
+        feature_idx[mask2] = vertices_idx[:, 1].unsqueeze(1).expand(-1, 3)[mask2]
+        fidx[mask0 | mask1 | mask2] = -1
+        
+        # virtual vertex
+        fidx[fidx > k.view(-1, 1) + 1] -= 1
+        fidx -= 1
+        feature_idx[fidx >= 0] = (self.vcnt + self.virtual_offsets[face_idx].view(-1, 1) + fidx)[fidx >= 0]
 
-        i, j = coords[..., 0], coords[..., 1]
-        lattice_idx = triangular_vertex_index(i, j, resolution)
-        owner_level = getattr(self, f"_owner_level_{level}")[lattice_idx]
-        owner_local = getattr(self, f"_owner_local_{level}")[lattice_idx]
-
-        face_vertices = self.face_vertices[face_idx]
-        corner_idx = torch.gather(
-            face_vertices,
-            1,
-            torch.clamp(owner_local, min=0, max=2),
-        )
-        face_offsets = self.level_offsets[face_idx]
-        virtual_offsets = torch.gather(
-            face_offsets,
-            1,
-            torch.clamp(owner_level - 1, min=0),
-        )
-        virtual_idx = (
-            self.vcnt
-            + virtual_offsets.to(torch.int64)
-            + owner_local
-        )
-        feature_idx = torch.where(
-            owner_level == 0,
-            corner_idx.to(torch.int64),
-            virtual_idx,
-        )
-
-        local_uv = torch.where(upper.unsqueeze(1), 1.0 - pf, pf)
-        weights = torch.cat(
-            [1.0 - local_uv.sum(dim=1, keepdim=True), local_uv],
-            dim=1,
-        )
-        return feature_idx, weights
-
-    def compute_feature_indices(self, face_idx, buv, levels=None):
-        face_idx = face_idx.to(torch.int64)
-        feature_idx = self.face_vertices[face_idx].to(torch.int64).clone()
-        weights = torch.cat(
-            [1.0 - buv.sum(dim=1, keepdim=True), buv],
-            dim=1,
-        )
-        if levels is None:
-            levels = self.subdivide_level[face_idx]
-            if self._active_max_level == 0:
-                return feature_idx, weights
-
-        active_max_level = getattr(
-            self, "_active_max_level", self.max_subdivide_level)
-        for level in range(1, active_max_level + 1):
-            mask = levels == level
-            refined_idx, refined_weights = self._refined_feature_indices(
-                face_idx[mask],
-                buv[mask],
-                level,
-            )
-            feature_idx[mask] = refined_idx
-            weights[mask] = refined_weights
-
-        return feature_idx, weights
-
-    def _lookup_features(self, face_idx, buv, levels=None):
-        feature_idx, weights = self.compute_feature_indices(
-            face_idx, buv, levels)
-        features = self.embeddings[feature_idx]
-        return torch.sum(features * weights.unsqueeze(2), dim=1)
+        return feature_idx, uv
 
     def finish_subdivide(self):
-        remaining = self.max_virtual_vertices - int(self.virtual_used.item())
-        active = self.subdivide_level < self.max_subdivide_level
-        if not bool(torch.any(active).item()):
-            return True
-        next_levels = torch.unique(
-            self.subdivide_level[active] + 1
-        ).cpu().tolist()
-        minimum_cost = min(
-            self.new_vertex_counts[int(level)]
-            for level in next_levels
-        )
-        return remaining < minimum_cost
+        v_vert = (self.subdivide_level + 2) * (self.subdivide_level + 3) // 2 - 3
+        return (v_vert.sum() / self.vcnt > 0.5)
 
-    def _update_sampling_weights(self):
-        resolution = torch.bitwise_left_shift(
-            torch.ones_like(self.subdivide_level),
-            self.subdivide_level,
-        )
-        w_vertices = (resolution + 1) * (resolution + 2) // 2
+    def update(self, level):
+
+        new_level = torch.clamp(self.subdivide_level + level, 0, 30)
+        self.generate_feature(new_level)
+        self.subdivide_level = new_level
+
+        w_vertices = (self.subdivide_level + 2) * (self.subdivide_level + 3) // 2
         w_vertices = w_vertices / w_vertices.sum()
-        sample_weight = (
-            self.w_area + w_vertices.cpu().numpy()
-        ) / 2
+        sample_weight = (self.w_area + w_vertices.cpu().numpy()) / 2
         sample_weight = np.maximum(sample_weight, 1e-8)
         sample_weight = sample_weight / sample_weight.sum()
         self.set_sample_weight(sample_weight)
 
-    def refresh_runtime_state(self):
-        self._active_max_level = int(
-            self.subdivide_level.max().item()
-        ) if self.subdivide_level.numel() > 0 else 0
-        self._update_sampling_weights()
-
-    def update(self, priorities):
-        """Advance selected faces by one dyadic level without moving parameters."""
-        priorities = priorities.detach()
-        if priorities.numel() != self.fcnt:
-            raise ValueError(
-                f"Expected {self.fcnt} refinement priorities, "
-                f"got {priorities.numel()}"
-            )
-        levels = self.subdivide_level.detach().cpu().numpy()
-        scores = priorities.reshape(-1).cpu().numpy()
-        candidates = np.flatnonzero(
-            (scores > 0)
-            & (levels < self.max_subdivide_level)
-        )
-        if candidates.size == 0:
-            return 0
-
-        order = candidates[
-            np.argsort(-scores[candidates], kind="stable")
-        ]
-        used = int(self.virtual_used.item())
-        accepted = []
-        for face in order:
-            next_level = int(levels[face]) + 1
-            count = self.new_vertex_counts[next_level]
-            if used + count > self.max_virtual_vertices:
+    def generate_feature(self, new_level):
+        shape_idx = torch.zeros((0, 1), dtype=torch.int32)
+        face_idx = torch.zeros((0, 1), dtype=torch.int32)
+        buv = torch.zeros((0, 2), dtype=torch.float32).cuda()
+        offsets = torch.zeros(self.fcnt, dtype=torch.int32)
+        offset = 0
+        # for i in tqdm(range(self.fcnt)):
+        for i in range(self.fcnt):
+            if new_level[i] == 0:
+                offsets[i] = offset
+                offset += 0
                 continue
-            accepted.append((int(face), next_level, used, count))
-            used += count
 
-        if not accepted:
-            return 0
+            si, fi = self.faces_ref[i], i
+            coords = generate_grid(new_level[i]) / (new_level[i] + 1)
+            
+            shape_idx = torch.cat([shape_idx, torch.full((coords.shape[0], 1), si, dtype=torch.int32)], dim=0)
+            face_idx = torch.cat([face_idx, torch.full((coords.shape[0], 1), fi, dtype=torch.int32)], dim=0)
+            buv = torch.cat([buv, coords], dim=0)
+            
+            offsets[i] = offset
+            offset += coords.shape[0]
+
+        feature_idx, uv = self.compute_feature_idx(shape_idx.view(-1).cuda(), face_idx.view(-1).cuda(), buv)
+        feature_idx[torch.any((feature_idx >= self.n_params), dim=1)] = 0
+        x = self.embeddings[feature_idx]
+        uv = torch.cat([1 - uv.sum(dim=1).unsqueeze(1), uv], dim=1)
+        x = torch.sum(x * uv.unsqueeze(2), dim=1)
 
         with torch.no_grad():
-            for face, next_level, offset, count in accepted:
-                resolution = 1 << next_level
-                coords = getattr(
-                    self, f"_new_coordinates_{next_level}"
-                )
-                buv = coords.to(
-                    device=self.embeddings.device,
-                    dtype=torch.float32,
-                ) / resolution
-                face_idx = torch.full(
-                    (count,),
-                    face,
-                    dtype=torch.int64,
-                    device=self.embeddings.device,
-                )
-                old_levels = torch.full(
-                    (count,),
-                    next_level - 1,
-                    dtype=torch.int32,
-                    device=self.embeddings.device,
-                )
-                initialized = self._lookup_features(
-                    face_idx, buv, old_levels)
-                start = self.vcnt + offset
-                self.embeddings[start:start + count].copy_(initialized)
-                self.level_offsets[face, next_level - 1] = offset
-                self.subdivide_level[face] = next_level
-
-            self.virtual_used.fill_(used)
-            self._active_max_level = max(
-                getattr(self, "_active_max_level", 0),
-                max(next_level for _, next_level, _, _ in accepted),
-            )
-
-        self._update_sampling_weights()
-        print(
-            f"Subdivide: refined {len(accepted)} faces, "
-            f"virtual vertices {used}/{self.max_virtual_vertices}",
-            flush=True,
-        )
-        return len(accepted)
+            old_embeddings = self.embeddings.clone()
+            n_params = int(np.ceil((self.vcnt + x.shape[0]) / 32) * 32)
+            self.embeddings = nn.Parameter(torch.empty(n_params, self.feature_dim).cuda())
+            self.embeddings[:self.vcnt] = old_embeddings[:self.vcnt]
+            self.embeddings[self.vcnt:self.vcnt+x.shape[0]] = x
+            self.n_params = n_params
+            self.virtual_offsets = offsets.cuda()
 
 
     def forward(self, si, buv, profiler=None):
@@ -907,10 +386,12 @@ class VertexFeature(nn.Module):
                     mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
                 prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
                 buv = point2_to_torch(buv, shape_idx.numel())
-                buv[:, 0].clamp_(min=0, max=1)
-                buv[:, 1].clamp_(min=0)
-                buv[:, 1] = torch.minimum(
-                    buv[:, 1], 1 - buv[:, 0])
+                buv[:, 0] = torch.clamp(buv[:, 0], min=0, max=1)
+                buv[:, 1] = torch.clamp(
+                    buv[:, 1],
+                    min=torch.zeros_like(buv[:, 1]),
+                    max=1 - buv[:, 0],
+                )
                 mask = si.is_valid().torch().to(torch.bool)
                 if mask.shape[0] != shape_idx.shape[0]:
                     mask = torch.ones(
@@ -921,18 +402,17 @@ class VertexFeature(nn.Module):
                 shape_idx[~mask] = 0
 
             face_idx = self.foffsets[shape_idx] + prim_idx
-            mask = mask & (face_idx >= 0) & (face_idx < self.fcnt)
+            mask = mask & (face_idx < self.fcnt)
             face_idx[~mask] = 0
-            feature_idx, weights = self.compute_feature_indices(
-                face_idx, buv)
-            mask = (
-                mask
-                & ~torch.any(feature_idx < 0, dim=1)
-                & ~torch.any(feature_idx >= self.n_params, dim=1)
-            )
+            feature_idx, uv = self.compute_feature_idx(
+                shape_idx, face_idx, buv)
+            mask = mask & ~torch.any(
+                (feature_idx >= self.n_params), dim=1)
             feature_idx[~mask] = 0
 
         with timer("vertex.lookup"):
             x = self.embeddings[feature_idx]
-            x = torch.sum(x * weights.unsqueeze(2), dim=1)
+            uv = torch.cat(
+                [1 - uv.sum(dim=1).unsqueeze(1), uv], dim=1)
+            x = torch.sum(x * uv.unsqueeze(2), dim=1)
         return x

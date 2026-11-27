@@ -12,7 +12,6 @@
         "batch_size": 16384,
         "steps": 200000,
         "learning_rate": 0.001,
-        "loss_interval": 500,
         "save_interval": 20000,
         "model_name": "dynamic.pth"
     },

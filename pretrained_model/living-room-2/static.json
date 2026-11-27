@@ -9,7 +9,6 @@
         "batch_size": 16384,
         "steps": 40000,
         "learning_rate": 0.005,
-        "loss_interval": 500,
         "save_interval": 10000,
         "model_name": "static.pth"
     },
