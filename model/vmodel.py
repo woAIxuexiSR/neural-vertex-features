@@ -7,12 +7,7 @@ import numpy as np
 import os
 from contextlib import nullcontext
 
-from encoding.frequency import Frequency
-from encoding.dense_grid import DenseGrid
-from encoding.hash_grid import HashGrid, TCNNGrid
-from encoding.compact_hash import CompactHash
 from encoding.vertex_feature import VertexFeature
-from encoding.kplanes import KPlanes
 from integrators.lhs_rhs import extract_input, vector3_to_torch
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))

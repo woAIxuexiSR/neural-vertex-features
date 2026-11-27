@@ -6,7 +6,6 @@ import tinycudann as tcnn
 import numpy as np
 import os
 from contextlib import nullcontext
-from encoding.hash_grid import HashGrid
 from encoding.vertex_feature import VertexFeature
 from integrators.lhs_rhs import extract_input
 
