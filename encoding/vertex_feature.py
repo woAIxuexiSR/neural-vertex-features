@@ -41,6 +41,62 @@ def mitsuba_array_from_torch(array_type, value, channel_count):
     )
 
 
+def _parameter_array(params, key, channels, dtype):
+    value = params[key]
+    array = value.numpy() if hasattr(value, "numpy") else np.asarray(value)
+    array = np.asarray(array).reshape(-1, channels)
+    return array.astype(dtype, copy=False)
+
+
+def _parameter_index(params, key):
+    value = params[key]
+    array = value.numpy() if hasattr(value, "numpy") else np.asarray(value)
+    return np.asarray(array).reshape(-1).astype(np.int64, copy=False)
+
+
+def _resolve_corner_indices(
+    params,
+    key,
+    corner_faces,
+    value_count,
+    fallback=None,
+):
+    """Resolve Mitsuba's optional per-vertex attribute index table."""
+    corner_faces = np.asarray(corner_faces, dtype=np.int64)
+    if corner_faces.size == 0:
+        return corner_faces
+
+    if key in params.keys():
+        index = _parameter_index(params, key)
+        if index.size:
+            max_corner = int(corner_faces.max())
+            if max_corner >= index.size:
+                raise RuntimeError(
+                    f"{key}: face references vertex {max_corner}, "
+                    f"but the index table has only {index.size} entries"
+                )
+            resolved = index[corner_faces]
+            if resolved.min() < 0 or resolved.max() >= value_count:
+                raise RuntimeError(
+                    f"{key}: resolved indices are outside "
+                    f"[0, {value_count})"
+                )
+            return resolved
+
+    if corner_faces.max() < value_count:
+        return corner_faces
+
+    if fallback is not None:
+        fallback = np.asarray(fallback, dtype=np.int64)
+        if fallback.size and fallback.min() >= 0 and fallback.max() < value_count:
+            return fallback
+
+    raise RuntimeError(
+        f"{key}: {value_count} values cannot cover face vertex "
+        f"index {int(corner_faces.max())}"
+    )
+
+
 def extract_data(scene: mi.Scene, params: mi.SceneParameters):
 
     shape_ptrs = scene.shapes_dr()
@@ -54,54 +110,125 @@ def extract_data(scene: mi.Scene, params: mi.SceneParameters):
     for i in range(num_shapes):
         idx_map[shape_idx[i]] = i
 
-    vertices, faces, faces_ref, normals, texcoords = [], [], [], [], []
-    voffsets, foffsets = np.zeros(num_shapes + 1, dtype=np.int32), np.zeros(num_shapes + 1, dtype=np.int32)
-    voffset, foffset = 0, 0
+    vertices, faces, faces_ref = [], [], []
+    normals, face_normals = [], []
+    texcoords, face_texcoords = [], []
+    voffsets = np.zeros(num_shapes + 1, dtype=np.int32)
+    noffsets = np.zeros(num_shapes + 1, dtype=np.int32)
+    toffsets = np.zeros(num_shapes + 1, dtype=np.int32)
+    foffsets = np.zeros(num_shapes + 1, dtype=np.int32)
+    voffset, noffset, toffset, foffset = 0, 0, 0, 0
     for i, [shape_id, shape_ptr, idx] in enumerate(sorted(shape_ids, key=lambda x: x[0])):
         if valid_shape(shape_ptr):
 
             shape_name = str(shape_id)
-            shape_vertices = params[shape_name + ".positions"].numpy().reshape((-1, 3)).astype(np.float64)
-            shape_faces = params[shape_name + ".faces"].numpy().reshape((-1, 3))
-            shape_faces_ref = np.ones(shape_faces.shape[0], dtype=np.int32) * idx
+            shape_vertices = _parameter_array(
+                params, shape_name + ".positions", 3, np.float32)
+            raw_faces = _parameter_array(
+                params, shape_name + ".faces", 3, np.int64)
+            shape_faces = _resolve_corner_indices(
+                params,
+                shape_name + ".position_index",
+                raw_faces,
+                shape_vertices.shape[0],
+            )
+            shape_faces_ref = np.full(
+                shape_faces.shape[0], idx, dtype=np.int32)
             normals_key = shape_name + ".normals"
             if normals_key in parameter_keys:
-                shape_normals = params[normals_key].numpy().reshape((-1, 3)).astype(np.float64)
+                shape_normals = _parameter_array(
+                    params, normals_key, 3, np.float32)
             else:
-                shape_normals = np.zeros((shape_vertices.shape[0], 3), dtype=np.float64)
+                shape_normals = np.zeros(
+                    (shape_vertices.shape[0], 3), dtype=np.float32)
             if shape_normals.shape[0] == 0:
-                shape_normals = np.zeros((shape_vertices.shape[0], 3), dtype=np.float64)
+                shape_normals = np.zeros(
+                    (shape_vertices.shape[0], 3), dtype=np.float32)
+                normals_key = None
+            if normals_key is None:
+                shape_normal_faces = shape_faces
+            else:
+                shape_normal_faces = _resolve_corner_indices(
+                    params,
+                    shape_name + ".normal_index",
+                    raw_faces,
+                    shape_normals.shape[0],
+                    fallback=shape_faces,
+                )
             texcoords_key = shape_name + ".texcoords"
             if texcoords_key in parameter_keys:
-                shape_texcoords = params[texcoords_key].numpy().reshape((-1, 2)).astype(np.float64)
+                shape_texcoords = _parameter_array(
+                    params, texcoords_key, 2, np.float32)
             else:
-                shape_texcoords = np.zeros((shape_vertices.shape[0], 2), dtype=np.float64)
+                shape_texcoords = np.zeros(
+                    (shape_vertices.shape[0], 2), dtype=np.float32)
             if shape_texcoords.shape[0] == 0:
-                shape_texcoords = np.zeros((shape_vertices.shape[0], 2), dtype=np.float64)
+                shape_texcoords = np.zeros(
+                    (shape_vertices.shape[0], 2), dtype=np.float32)
+                texcoords_key = None
+            if texcoords_key is None:
+                shape_texcoord_faces = shape_faces
+            else:
+                # Mitsuba stores texcoords per split vertex, unlike positions.
+                shape_texcoord_faces = _resolve_corner_indices(
+                    params,
+                    shape_name + ".texcoord_index",
+                    raw_faces,
+                    shape_texcoords.shape[0],
+                    fallback=raw_faces,
+                )
             vertices.append(shape_vertices)
-            faces.append(shape_faces)
+            faces.append(shape_faces.astype(np.int32, copy=False))
             faces_ref.append(shape_faces_ref)
             normals.append(shape_normals)
+            face_normals.append(shape_normal_faces.astype(np.int32, copy=False))
             texcoords.append(shape_texcoords)
+            face_texcoords.append(
+                shape_texcoord_faces.astype(np.int32, copy=False))
 
             voffsets[idx] = voffset
+            noffsets[idx] = noffset
+            toffsets[idx] = toffset
             foffsets[idx] = foffset
             voffset += shape_vertices.shape[0]
+            noffset += shape_normals.shape[0]
+            toffset += shape_texcoords.shape[0]
             foffset += shape_faces.shape[0]
 
         else:
             voffsets[idx] = voffset
+            noffsets[idx] = noffset
+            toffsets[idx] = toffset
             foffsets[idx] = foffset
 
-    vertices = torch.from_numpy(np.concatenate(vertices, axis=0, dtype=np.float64))
+    vertices = torch.from_numpy(np.concatenate(vertices, axis=0))
     faces = torch.from_numpy(np.concatenate(faces, axis=0, dtype=np.int32))
     faces_ref = torch.from_numpy(np.concatenate(faces_ref, axis=0, dtype=np.int32))
-    normals = torch.from_numpy(np.concatenate(normals, axis=0, dtype=np.float64))
-    texcoords = torch.from_numpy(np.concatenate(texcoords, axis=0, dtype=np.float64))
+    normals = torch.from_numpy(np.concatenate(normals, axis=0))
+    face_normals = torch.from_numpy(
+        np.concatenate(face_normals, axis=0, dtype=np.int32))
+    texcoords = torch.from_numpy(np.concatenate(texcoords, axis=0))
+    face_texcoords = torch.from_numpy(
+        np.concatenate(face_texcoords, axis=0, dtype=np.int32))
     voffsets = torch.tensor(voffsets, dtype=torch.int32).reshape(-1, 1)
+    noffsets = torch.tensor(noffsets, dtype=torch.int32).reshape(-1, 1)
+    toffsets = torch.tensor(toffsets, dtype=torch.int32).reshape(-1, 1)
     foffsets = torch.tensor(foffsets, dtype=torch.int32)
     
-    return idx_map, vertices, faces, faces_ref, normals, texcoords, voffsets, foffsets
+    return (
+        idx_map,
+        vertices,
+        faces,
+        faces_ref,
+        normals,
+        face_normals,
+        texcoords,
+        face_texcoords,
+        voffsets,
+        noffsets,
+        toffsets,
+        foffsets,
+    )
 
 
 def compute_faces_area(vertices, voffsets, faces, faces_ref):
@@ -137,16 +264,48 @@ def sample_triangle(
     uv = torch.sum(texcoords * bary_coords.unsqueeze(2), dim=1)
     ps.uv = mitsuba_array_from_torch(mi.Point2f, uv, 2)
 
+    e0 = vertices[:, 1] - vertices[:, 0]
+    e1 = vertices[:, 2] - vertices[:, 0]
+    geometric_normal = torch.cross(e0, e1, dim=1)
+    geometric_normal = geometric_normal / torch.clamp(
+        torch.norm(geometric_normal, dim=1, keepdim=True),
+        min=1e-20,
+    )
+
     normal = torch.sum(normals * bary_coords.unsqueeze(2), dim=1)
     mask = torch.norm(normal, dim=1) > 0
-    e0, e1 = vertices[:, 1] - vertices[:, 0], vertices[:, 2] - vertices[:, 0]
-    normal[~mask] = torch.cross(e0[~mask], e1[~mask], dim=1)
+    normal[~mask] = geometric_normal[~mask]
     normal[torch.norm(normal, dim=1) < 1e-5] = 1
     normal = normal / torch.norm(normal, dim=1, keepdim=True)
+    normal = torch.where(
+        torch.sum(normal * geometric_normal, dim=1, keepdim=True) < 0,
+        -normal,
+        normal,
+    )
 
     ps.n = mitsuba_array_from_torch(mi.Vector3f, normal, 3)
 
-    return ps, bary_coords[:, 1:].to(torch.float32)
+    edge_lengths = torch.stack(
+        (
+            torch.norm(e0, dim=1),
+            torch.norm(e1, dim=1),
+            torch.norm(vertices[:, 2] - vertices[:, 1], dim=1),
+        ),
+        dim=1,
+    )
+    max_position = torch.max(torch.abs(vertices), dim=1).values
+    position_error = (
+        torch.sum(torch.abs(geometric_normal) * max_position, dim=1)
+        + torch.sum(edge_lengths, dim=1)
+        - torch.min(edge_lengths, dim=1).values
+    ) * mi.math.PositionEpsilon
+    ps.p_err = mi.Float(position_error.to(torch.float32).contiguous())
+
+    return (
+        ps,
+        bary_coords[:, 1:].to(torch.float32),
+        geometric_normal.to(torch.float32),
+    )
 
 
 def vertex_index(i, j, k):
@@ -203,7 +362,20 @@ class VertexFeature(nn.Module):
         self.params: mi.SceneParameters = mi.traverse(scene)
         self.feature_dim = feature_dim
 
-        idx_map, vertices, faces, faces_ref, normals, texcoords, voffsets, foffsets = extract_data(scene, self.params)
+        (
+            idx_map,
+            vertices,
+            faces,
+            faces_ref,
+            normals,
+            face_normals,
+            texcoords,
+            face_texcoords,
+            voffsets,
+            noffsets,
+            toffsets,
+            foffsets,
+        ) = extract_data(scene, self.params)
 
         self.idx_map = idx_map.cuda()
         self.vertices = vertices.cuda()
@@ -211,8 +383,12 @@ class VertexFeature(nn.Module):
         self.faces_ref = faces_ref.cuda()
         self.faces_area = compute_faces_area(vertices, voffsets, faces, faces_ref).cuda()
         self.normals = normals.cuda()
+        self.face_normals = face_normals.cuda()
         self.texcoords = texcoords.cuda()
+        self.face_texcoords = face_texcoords.cuda()
         self.voffsets = voffsets.cuda()
+        self.noffsets = noffsets.cuda()
+        self.toffsets = toffsets.cuda()
         self.foffsets = foffsets.cuda()
 
         self.vcnt = vertices.shape[0]
@@ -248,11 +424,26 @@ class VertexFeature(nn.Module):
         self.scene = scene
         self.params = params
         
-        _, vertices, _, _, normals, texcoords, _, _ = extract_data(scene, params)
+        (
+            _,
+            vertices,
+            _,
+            _,
+            normals,
+            face_normals,
+            texcoords,
+            face_texcoords,
+            _,
+            _,
+            _,
+            _,
+        ) = extract_data(scene, params)
         
         self.vertices = vertices.cuda()
         self.normals = normals.cuda()
+        self.face_normals = face_normals.cuda()
         self.texcoords = texcoords.cuda()
+        self.face_texcoords = face_texcoords.cuda()
     
 
     def sample_si(self, sample1: mi.Float, sample2: mi.Point2f, sample3: mi.Point2f):
@@ -267,10 +458,16 @@ class VertexFeature(nn.Module):
 
         shape_idx = self.faces_ref[fidx]
         vertices_idx = self.voffsets[shape_idx] + self.faces[fidx]
-        ps, buv = sample_triangle(
+        normals_idx = (
+            self.noffsets[shape_idx] + self.face_normals[fidx]
+        )
+        texcoords_idx = (
+            self.toffsets[shape_idx] + self.face_texcoords[fidx]
+        )
+        ps, buv, geometric_normal = sample_triangle(
             self.vertices[vertices_idx],
-            self.normals[vertices_idx],
-            self.texcoords[vertices_idx],
+            self.normals[normals_idx],
+            self.texcoords[texcoords_idx],
             point2_to_torch(sample2, fidx.shape[0])
         )
         prim_idx = fidx - self.foffsets[shape_idx]
@@ -280,6 +477,9 @@ class VertexFeature(nn.Module):
         si.shape = dr.gather(mi.ShapePtr, self.scene.shapes_dr(), mi.Int(self.idx_map[shape_idx]))
         si.prim_index = mi.UInt32(prim_idx)
         si.t = mi.Float(0)
+        si.n = mitsuba_array_from_torch(
+            mi.Normal3f, geometric_normal, 3
+        )
 
         active_two_sided = mi.has_flag(si.bsdf().flags(), mi.BSDFFlags.BackSide)
         si.wi = dr.select(

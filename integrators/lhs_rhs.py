@@ -176,7 +176,7 @@ def render_rhs(
         profiler.start_segment("rhs.path_core")
 
     si: mi.SurfaceInteraction3f = mi.SurfaceInteraction3f(si)
-    ray: mi.Ray3f = mi.Ray3f(si.p, si.to_world(si.wi))
+    ray: mi.Ray3f = si.spawn_ray(si.to_world(si.wi))
     active = mi.Bool(True)
     throughput = mi.Color3f(1.0)
     result = mi.Color3f(0.0)
@@ -331,7 +331,7 @@ def render_rhs(
 def render_pt(scene: mi.Scene, sampler: mi.Sampler, si: mi.SurfaceInteraction3f):
 
     si: mi.SurfaceInteraction3f = mi.SurfaceInteraction3f(si)
-    ray: mi.Ray3f = mi.Ray3f(si.p, si.to_world(si.wi))
+    ray: mi.Ray3f = si.spawn_ray(si.to_world(si.wi))
     active = mi.Bool(True)
     throughput = mi.Color3f(1.0)
     result = mi.Color3f(0.0)
