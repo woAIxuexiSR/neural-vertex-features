@@ -17,7 +17,7 @@
         "model_name": "dynamic.pth"
     },
     "model": {
-        "type": "DModel",
+        "type": "DynamicModel",
         "feature_dim": 8,
 
         "grid_type_2d": "HashGrid",

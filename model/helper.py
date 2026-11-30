@@ -1,8 +1,8 @@
 from model.loss import *
 import torch
 
-from model.vmodel import VModel
-from model.dmodel import DModel
+from model.static_model import StaticModel
+from model.dynamic_model import DynamicModel
 
 def get_loss_fn(name):
 
@@ -35,10 +35,10 @@ def get_loss_fn(name):
     
 def get_model(name, path, *args):
 
-    if name == "VModel":
-        model = VModel(*args)
-    elif name == "DModel":
-        model = DModel(*args)
+    if name == "StaticModel":
+        model = StaticModel(*args)
+    elif name == "DynamicModel":
+        model = DynamicModel(*args)
     else:
         raise ValueError(f"Unknown model type: {name}")
 

@@ -42,7 +42,7 @@ network_config = {
     "n_hidden_layers": 4,
 }
 
-class VModel(nn.Module):
+class StaticModel(nn.Module):
     def __init__(self, dscene, config: dict):
         super().__init__()
 
@@ -78,24 +78,17 @@ class VModel(nn.Module):
             flush=True,
         )
         
-        # mlp
+        # Use the same fused MLP backend as the dynamic model.
         self.n_hidden_layers = config["n_hidden_layers"]
         self.n_neurons = config["n_neurons"]
 
         self.n_input_dims = self.encoding_dim + self.encoding.n_output_dims
-        layers = []
-        for _ in range(self.n_hidden_layers):
-            layers.append(nn.Linear(self.n_neurons, self.n_neurons))
-            layers.append(nn.ReLU())
-        self.mlp = nn.Sequential(
-            nn.Linear(self.n_input_dims, self.n_neurons),
-            nn.ReLU(),
-            *layers,
-            nn.Linear(self.n_neurons, 3)
-        )
-        # network_config["n_neurons"] = self.n_neurons
-        # network_config["n_hidden_layers"] = self.n_hidden_layers
-        # self.mlp = tcnn.Network(self.n_input_dims, 3, network_config)
+        mlp_config = {
+            **network_config,
+            "n_neurons": self.n_neurons,
+            "n_hidden_layers": self.n_hidden_layers,
+        }
+        self.mlp = tcnn.Network(self.n_input_dims, 3, mlp_config)
 
     def forward(self, si, vars: np.ndarray, buv, profiler=None):
         timer = (

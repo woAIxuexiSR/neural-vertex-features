@@ -68,7 +68,7 @@ vvmlp_network_config = {
     "n_hidden_layers": 4,
 }
 
-class DModel(nn.Module):
+class DynamicModel(nn.Module):
 
     def __init__(self, dscene, config: dict):
         super().__init__()

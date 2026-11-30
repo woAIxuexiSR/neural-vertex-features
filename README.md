@@ -126,7 +126,7 @@ python test.py -c pretrained_model/dining-room/dynamic.json -m pretrained_model/
 
 | Field | Description |
 |---|---|
-| `type` | Model type (`VModel` for static, `DModel` for dynamic) |
+| `type` | Model type (`StaticModel` for static, `DynamicModel` for dynamic) |
 | `feature_dim` | Per-vertex feature dimension |
 | `max_subdivide_level` | Maximum dyadic subdivision level (`2^level` segments per edge, default: `5`) |
 | `max_virtual_ratio` | Virtual-vertex pool size relative to the original vertex count (default: `0.5`) |

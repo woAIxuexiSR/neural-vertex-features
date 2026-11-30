@@ -14,7 +14,7 @@
         "model_name": "static.pth"
     },
     "model": {
-        "type": "VModel",
+        "type": "StaticModel",
         "feature_dim": 4,
         "n_hidden_layers": 4,
         "n_neurons": 256
