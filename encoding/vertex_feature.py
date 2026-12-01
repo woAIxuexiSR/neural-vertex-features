@@ -929,7 +929,7 @@ class VertexFeature(nn.Module):
         return len(accepted)
 
 
-    def forward(self, si, buv, profiler=None):
+    def forward(self, si, buv, face_idx=None, profiler=None):
         timer = (
             profiler.measure
             if profiler is not None
@@ -937,35 +937,51 @@ class VertexFeature(nn.Module):
         )
 
         with timer("vertex.prepare"):
-            with dr.suspend_grad():
-                shape_idx = dr.reinterpret_array(
-                    mi.Int, dr.reinterpret_array(mi.UInt, si.shape)).torch()
-                prim_idx = dr.reinterpret_array(mi.Int, si.prim_index).torch()
-                buv = point2_to_torch(buv, shape_idx.numel())
-                buv[:, 0].clamp_(min=0, max=1)
-                buv[:, 1].clamp_(min=0)
-                buv[:, 1] = torch.minimum(
-                    buv[:, 1], 1 - buv[:, 0])
-                mask = si.is_valid().torch().to(torch.bool)
-                if mask.shape[0] != shape_idx.shape[0]:
-                    mask = torch.ones(
-                        shape_idx.shape[0],
-                        dtype=torch.bool,
-                        device=mask.device,
-                    )
-                shape_idx[~mask] = 0
+            with timer("vertex.index_transfer"):
+                with dr.suspend_grad():
+                    if face_idx is None:
+                        shape_idx = dr.reinterpret_array(
+                            mi.Int,
+                            dr.reinterpret_array(mi.UInt, si.shape),
+                        ).torch()
+                        prim_idx = dr.reinterpret_array(
+                            mi.Int, si.prim_index).torch()
+                        face_idx = self.foffsets[shape_idx] + prim_idx
+                    else:
+                        face_idx = face_idx.to(
+                            device=self.foffsets.device,
+                            dtype=torch.int64,
+                        ).clone()
 
-            face_idx = self.foffsets[shape_idx] + prim_idx
-            mask = mask & (face_idx >= 0) & (face_idx < self.fcnt)
-            face_idx[~mask] = 0
-            feature_idx, weights = self.compute_feature_indices(
-                face_idx, buv)
-            mask = (
-                mask
-                & ~torch.any(feature_idx < 0, dim=1)
-                & ~torch.any(feature_idx >= self.n_params, dim=1)
-            )
-            feature_idx[~mask] = 0
+                    buv = point2_to_torch(buv, face_idx.shape[0])
+                    buv[:, 0].clamp_(min=0, max=1)
+                    buv[:, 1].clamp_(min=0)
+                    buv[:, 1] = torch.minimum(
+                        buv[:, 1], 1 - buv[:, 0])
+                    mask = si.is_valid().torch().to(torch.bool)
+                    if mask.shape[0] != face_idx.shape[0]:
+                        mask = torch.ones(
+                            face_idx.shape[0],
+                            dtype=torch.bool,
+                            device=mask.device,
+                        )
+                    face_idx[~mask] = 0
+
+            with timer("vertex.face_index"):
+                mask = mask & (face_idx >= 0) & (face_idx < self.fcnt)
+                face_idx[~mask] = 0
+
+            with timer("vertex.feature_indices"):
+                feature_idx, weights = self.compute_feature_indices(
+                    face_idx, buv)
+
+            with timer("vertex.validate"):
+                mask = (
+                    mask
+                    & ~torch.any(feature_idx < 0, dim=1)
+                    & ~torch.any(feature_idx >= self.n_params, dim=1)
+                )
+                feature_idx[~mask] = 0
 
         with timer("vertex.lookup"):
             x = self.embeddings[feature_idx]

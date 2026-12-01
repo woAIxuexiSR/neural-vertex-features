@@ -142,7 +142,14 @@ class DynamicModel(nn.Module):
         self.mlp_input_dims = self.encoding_dim + self.encoding.n_output_dims + self.vvmlp_output_dims
         self.mlp = tcnn.Network(self.mlp_input_dims, 3, network_config)
         
-    def forward(self, si, vars: np.ndarray, buv, profiler=None):
+    def forward(
+        self,
+        si,
+        vars: np.ndarray,
+        buv,
+        face_idx=None,
+        profiler=None,
+    ):
         timer = (
             profiler.measure
             if profiler is not None
@@ -185,7 +192,12 @@ class DynamicModel(nn.Module):
                 n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
 
         with timer("model.vertex_features"):
-            e = self.spatial_encoding(si, buv, profiler=profiler)
+            e = self.spatial_encoding(
+                si,
+                buv,
+                face_idx=face_idx,
+                profiler=profiler,
+            )
 
         var_num = self.var_num
         with timer("model.encoding"):

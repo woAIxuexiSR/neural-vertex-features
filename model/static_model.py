@@ -8,7 +8,7 @@ import os
 from contextlib import nullcontext
 
 from encoding.vertex_feature import VertexFeature
-from integrators.lhs_rhs import extract_input, vector3_to_torch
+from integrators.lhs_rhs import extract_input
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
 
@@ -90,7 +90,14 @@ class StaticModel(nn.Module):
         }
         self.mlp = tcnn.Network(self.n_input_dims, 3, mlp_config)
 
-    def forward(self, si, vars: np.ndarray, buv, profiler=None):
+    def forward(
+        self,
+        si,
+        vars: np.ndarray,
+        buv,
+        face_idx=None,
+        profiler=None,
+    ):
         timer = (
             profiler.measure
             if profiler is not None
@@ -102,9 +109,25 @@ class StaticModel(nn.Module):
                 _, dirs, normals, albedo = extract_input(si)
 
                 count = dr.width(si.p)
-                wi = vector3_to_torch(dirs, count)
-                n = vector3_to_torch(normals, count)
-                f_d = vector3_to_torch(albedo, count)
+                packed = dr.stack(
+                    [
+                        dirs.x,
+                        dirs.y,
+                        dirs.z,
+                        normals.x,
+                        normals.y,
+                        normals.z,
+                        albedo.x,
+                        albedo.y,
+                        albedo.z,
+                    ],
+                    axis=0,
+                ).torch()
+                wi, n, f_d = (
+                    packed.reshape(3, 3, count)
+                    .transpose(1, 2)
+                    .unbind(0)
+                )
 
                 wi[wi.isnan()] = 0.0
                 n[n.isnan()] = 0.0
@@ -113,7 +136,12 @@ class StaticModel(nn.Module):
                 n = (nn.functional.normalize(n, dim=1) + 1) * 0.5
 
         with timer("model.vertex_features"):
-            x = self.spatial_encoding(si, buv, profiler=profiler)
+            x = self.spatial_encoding(
+                si,
+                buv,
+                face_idx=face_idx,
+                profiler=profiler,
+            )
         with timer("model.encoding"):
             e = self.encoding(
                 torch.cat([wi, n, f_d], dim=1)

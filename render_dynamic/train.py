@@ -124,7 +124,14 @@ def train(dscene, model, config, out_dir, profile_steps=0):
 
         with timer("render.lhs"):
             _, Le_lhs, out_lhs, valid_lhs = render_lhs(
-                scene, v, si_lhs, buv_lhs, model, profiler=profiler)
+                scene,
+                v,
+                si_lhs,
+                buv_lhs,
+                model,
+                face_idx=face_idx,
+                profiler=profiler,
+            )
         with timer("render.rhs"):
             L_rhs, _, _, _, _ = render_rhs(
                 scene, v, r_sampler, si_rhs, buv_rhs, model,

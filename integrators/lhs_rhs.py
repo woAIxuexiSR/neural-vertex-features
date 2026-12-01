@@ -40,13 +40,21 @@ def extract_input(si: mi.SurfaceInteraction3f):
     diffuse_reflectance = bsdf.eval_attribute_3(
         "diffuse_reflectance", si_view)
     reflectance = bsdf.eval_attribute_3("reflectance", si_view)
+    bsdf_features = bsdf.eval_features(si_view)
     has_diffuse_reflectance = bsdf.has_attribute(
         "diffuse_reflectance")
     has_reflectance = bsdf.has_attribute("reflectance")
     albedo = dr.select(
         has_diffuse_reflectance,
         diffuse_reflectance,
-        dr.select(has_reflectance, reflectance, mi.Color3f(0.0)),
+        dr.select(
+            has_reflectance,
+            reflectance,
+            # Glossy BSDFs such as roughconductor do not expose a
+            # diffuse/reflectance attribute. Their effective reflectance
+            # is available through the modern BSDF feature interface.
+            bsdf_features.specular_reflectance,
+        ),
     )
 
     return pos, dirs, normals, albedo
@@ -131,6 +139,7 @@ def render_lhs(
     si: mi.SurfaceInteraction3f,
     buv: mi.Point2f,
     model,
+    face_idx=None,
     profiler=None,
 ):
 
@@ -143,10 +152,16 @@ def render_lhs(
         ))
         
         if profiler is None:
-            out = model(si, v, buv)
+            out = model(si, v, buv, face_idx=face_idx)
         else:
             with profiler.measure("lhs.model"):
-                out = model(si, v, buv, profiler=profiler)
+                out = model(
+                    si,
+                    v,
+                    buv,
+                    face_idx=face_idx,
+                    profiler=profiler,
+                )
 
         not_emitter = (Le.x == 0.0) & (Le.y == 0.0) & (Le.z == 0.0)
         active_nr = valid & not_emitter
@@ -271,7 +286,9 @@ def render_rhs(
 
     active = active_next
 
-    si, buv = ray_intersect_with_buv(scene, ray, active)
+    # BUV is only needed by the final first_smooth interaction below. The
+    # intermediate interaction is used for emission/MIS bookkeeping only.
+    si = scene.ray_intersect(ray, active_mask(active))
 
     mis_weight = dr.select(
         prev_bsdf_delta, mi.Float(1.0), mi.Float(0.0))
