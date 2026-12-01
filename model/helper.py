@@ -45,15 +45,12 @@ def get_model(name, path, *args):
     model = model.cuda()
     if path != "":
         checkpoint = torch.load(path)
-        if isinstance(checkpoint, dict) and "model" in checkpoint:
-            if checkpoint.get("format_version") != 2:
-                raise RuntimeError(
-                    "This checkpoint uses the legacy non-hierarchical "
-                    "vertex-feature format and cannot be loaded."
-                )
-            model.load_state_dict(checkpoint["model"])
-        else:
-            model.load_state_dict(checkpoint)
+        if not isinstance(checkpoint, dict):
+            raise RuntimeError("Checkpoint must contain 'model' and 'k'.")
+        if "model" not in checkpoint or "k" not in checkpoint:
+            raise RuntimeError("Checkpoint must contain 'model' and 'k'.")
+        model.spatial_encoding.restore_runtime_state(checkpoint["k"])
+        model.load_state_dict(checkpoint["model"])
         model.spatial_encoding.refresh_runtime_state()
 
     return model

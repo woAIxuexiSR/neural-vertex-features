@@ -197,8 +197,13 @@ def train(dscene, model, config, out_dir, profile_steps=0):
                     )[mask]
                     refinement_priority = np.maximum(
                         refinement_priority, 0)
-                    model.spatial_encoding.update(
+                    refined = model.spatial_encoding.update(
                         torch.from_numpy(refinement_priority).cuda())
+                    if refined:
+                        optimizer = torch.optim.Adam(
+                            model.parameters(),
+                            lr=current_lr,
+                        )
 
                     subdivide_surface_loss = np.zeros(fcnt, dtype=np.float32)
                     subdivide_surface_var = np.zeros(fcnt, dtype=np.float32)
@@ -210,7 +215,9 @@ def train(dscene, model, config, out_dir, profile_steps=0):
         if step % save_interval == save_interval - 1:
             checkpoint = {
                 "model": model.state_dict(),
-                "format_version": 2,
+                "k": model.spatial_encoding.subdivide_level.detach().cpu().to(
+                    torch.uint8
+                ),
             }
             torch.save(checkpoint, out_dir + "/" + config["model_name"])
 

@@ -535,18 +535,17 @@ class VertexFeature(nn.Module):
         self.register_buffer(
             "subdivide_level",
             torch.zeros(self.fcnt, dtype=torch.int32),
+            persistent=False,
         )
         self.register_buffer(
-            "level_offsets",
-            torch.full(
-                (self.fcnt, self.max_subdivide_level),
-                -1,
-                dtype=torch.int32,
-            ),
+            "virtual_offsets",
+            torch.zeros(self.fcnt, dtype=torch.int64),
+            persistent=False,
         )
         self.register_buffer(
             "virtual_used",
             torch.zeros((), dtype=torch.int64),
+            persistent=False,
         )
         self._active_max_level = 0
 
@@ -554,10 +553,14 @@ class VertexFeature(nn.Module):
             self.max_subdivide_level
         )
         self.new_vertex_counts = [0] * (self.max_subdivide_level + 1)
+        self.level_prefix_offsets = [0] * (self.max_subdivide_level + 1)
         for level in range(1, self.max_subdivide_level + 1):
             coords = new_coordinates[level]
             owner_level, owner_local = level_tables[level]
             self.new_vertex_counts[level] = coords.shape[0]
+            self.level_prefix_offsets[level] = (
+                self.level_prefix_offsets[level - 1] + coords.shape[0]
+            )
             self.register_buffer(
                 f"_new_coordinates_{level}",
                 coords,
@@ -573,6 +576,11 @@ class VertexFeature(nn.Module):
                 owner_local,
                 persistent=False,
             )
+        self.register_buffer(
+            "_level_prefix_offsets",
+            torch.tensor(self.level_prefix_offsets, dtype=torch.int64),
+            persistent=False,
+        )
 
         w_vertex = np.ones(self.fcnt, dtype=np.float32) / self.fcnt
         self.w_area = (self.faces_area / torch.sum(self.faces_area)).cpu().numpy()
@@ -581,11 +589,7 @@ class VertexFeature(nn.Module):
         sample_weight = sample_weight / sample_weight.sum()
         self.set_sample_weight(sample_weight)
 
-        self.n_params = int(
-            np.ceil(
-                (self.vcnt + self.max_virtual_vertices) / 32
-            ) * 32
-        )
+        self.n_params = int(np.ceil(self.vcnt / 32) * 32)
         self.embeddings = nn.Parameter(torch.empty(self.n_params, self.feature_dim))
         torch.nn.init.xavier_uniform_(self.embeddings)
 
@@ -762,12 +766,10 @@ class VertexFeature(nn.Module):
             1,
             torch.clamp(owner_local, min=0, max=2),
         )
-        face_offsets = self.level_offsets[face_idx]
-        virtual_offsets = torch.gather(
-            face_offsets,
-            1,
-            torch.clamp(owner_level - 1, min=0),
-        )
+        virtual_offsets = self.virtual_offsets[face_idx].unsqueeze(1)
+        virtual_offsets = virtual_offsets + self._level_prefix_offsets[
+            torch.clamp(owner_level - 1, min=0)
+        ]
         virtual_idx = (
             self.vcnt
             + virtual_offsets.to(torch.int64)
@@ -847,13 +849,151 @@ class VertexFeature(nn.Module):
         self.set_sample_weight(sample_weight)
 
     def refresh_runtime_state(self):
+        self._rebuild_runtime_layout(self.subdivide_level)
         self._active_max_level = int(
             self.subdivide_level.max().item()
         ) if self.subdivide_level.numel() > 0 else 0
         self._update_sampling_weights()
 
+    def _runtime_offsets(self, levels):
+        levels = levels.to(
+            device=self.embeddings.device,
+            dtype=torch.int64,
+        ).reshape(-1)
+        level_counts = self._level_prefix_offsets.to(levels.device)
+        per_face_count = level_counts[levels]
+        offsets = torch.zeros_like(per_face_count)
+        if offsets.numel() > 1:
+            offsets[1:] = torch.cumsum(per_face_count[:-1], dim=0)
+        return offsets, int(per_face_count.sum().item())
+
+    @torch.no_grad()
+    def _rebuild_runtime_layout(self, levels):
+        levels = levels.detach().to(
+            device=self.embeddings.device,
+            dtype=torch.int32,
+        ).reshape(-1)
+        if levels.numel() != self.fcnt:
+            raise ValueError(
+                f"Expected {self.fcnt} subdivision levels, "
+                f"got {levels.numel()}"
+            )
+        if bool(torch.any(levels < 0).item()) or bool(
+            torch.any(levels > self.max_subdivide_level).item()
+        ):
+            raise ValueError("Subdivision levels exceed configured limits")
+
+        offsets, virtual_used = self._runtime_offsets(levels)
+        self.virtual_offsets = offsets
+        self.virtual_used.fill_(virtual_used)
+        self.subdivide_level.copy_(levels)
+        self._active_max_level = int(levels.max().item()) if levels.numel() else 0
+
+    @torch.no_grad()
+    def restore_runtime_state(self, levels):
+        """Prepare the parameter shape and runtime offsets before loading."""
+        levels = torch.as_tensor(
+            levels,
+            device=self.embeddings.device,
+            dtype=torch.int32,
+        ).reshape(-1)
+        if levels.numel() != self.fcnt:
+            raise ValueError(
+                f"Expected {self.fcnt} subdivision levels, "
+                f"got {levels.numel()}"
+            )
+        if bool(torch.any(levels < 0).item()) or bool(
+            torch.any(levels > self.max_subdivide_level).item()
+        ):
+            raise ValueError("Subdivision levels exceed configured limits")
+        _, virtual_used = self._runtime_offsets(levels)
+        if virtual_used > self.max_virtual_vertices:
+            raise ValueError(
+                "Checkpoint subdivision state exceeds the virtual-feature "
+                "capacity"
+            )
+        n_params = int(np.ceil((self.vcnt + virtual_used) / 32) * 32)
+        if self.embeddings.shape[0] != n_params:
+            self.embeddings = nn.Parameter(
+                torch.empty(
+                    n_params,
+                    self.feature_dim,
+                    device=self.embeddings.device,
+                    dtype=self.embeddings.dtype,
+                )
+            )
+        self.n_params = n_params
+        self._rebuild_runtime_layout(levels)
+        self._update_sampling_weights()
+
+    @torch.no_grad()
+    def _rebuild_embeddings(self, new_levels):
+        old_levels = self.subdivide_level.clone()
+        old_embeddings = self.embeddings
+        offsets, virtual_used = self._runtime_offsets(new_levels)
+        device = old_embeddings.device
+
+        virtual_features = torch.empty(
+            virtual_used,
+            self.feature_dim,
+            device=device,
+            dtype=old_embeddings.dtype,
+        )
+        for level in range(1, self.max_subdivide_level + 1):
+            face_idx = torch.nonzero(new_levels >= level).reshape(-1)
+            if face_idx.numel() == 0:
+                continue
+
+            coords = getattr(self, f"_new_coordinates_{level}").to(
+                device=device,
+                dtype=torch.float32,
+            )
+            count = coords.shape[0]
+            query_face_idx = torch.repeat_interleave(face_idx, count)
+            query_buv = coords.repeat((face_idx.numel(), 1))
+            query_buv = query_buv / float(1 << level)
+            query_levels = old_levels[query_face_idx]
+            initialized = self._lookup_features(
+                query_face_idx,
+                query_buv,
+                query_levels,
+            )
+
+            local = torch.arange(
+                count,
+                device=device,
+                dtype=torch.int64,
+            )
+            local = local.unsqueeze(0).expand(face_idx.numel(), -1)
+            destination = (
+                offsets[face_idx].unsqueeze(1)
+                + self.level_prefix_offsets[level - 1]
+                + local
+            ).reshape(-1)
+            virtual_features[destination] = initialized
+
+        n_params = int(np.ceil((self.vcnt + virtual_used) / 32) * 32)
+        new_embeddings = nn.Parameter(
+            torch.empty(
+                n_params,
+                self.feature_dim,
+                device=device,
+                dtype=old_embeddings.dtype,
+            )
+        )
+        torch.nn.init.xavier_uniform_(new_embeddings)
+        new_embeddings[:self.vcnt].copy_(old_embeddings[:self.vcnt])
+        if virtual_used:
+            new_embeddings[
+                self.vcnt:self.vcnt + virtual_used
+            ].copy_(virtual_features)
+
+        self.embeddings = new_embeddings
+        self.n_params = n_params
+        self._rebuild_runtime_layout(new_levels)
+
     def update(self, priorities):
-        """Advance selected faces by one dyadic level without moving parameters."""
+        """Advance selected faces and rebuild the canonical feature layout."""
         priorities = priorities.detach()
         if priorities.numel() != self.fcnt:
             raise ValueError(
@@ -885,40 +1025,10 @@ class VertexFeature(nn.Module):
         if not accepted:
             return 0
 
-        with torch.no_grad():
-            for face, next_level, offset, count in accepted:
-                resolution = 1 << next_level
-                coords = getattr(
-                    self, f"_new_coordinates_{next_level}"
-                )
-                buv = coords.to(
-                    device=self.embeddings.device,
-                    dtype=torch.float32,
-                ) / resolution
-                face_idx = torch.full(
-                    (count,),
-                    face,
-                    dtype=torch.int64,
-                    device=self.embeddings.device,
-                )
-                old_levels = torch.full(
-                    (count,),
-                    next_level - 1,
-                    dtype=torch.int32,
-                    device=self.embeddings.device,
-                )
-                initialized = self._lookup_features(
-                    face_idx, buv, old_levels)
-                start = self.vcnt + offset
-                self.embeddings[start:start + count].copy_(initialized)
-                self.level_offsets[face, next_level - 1] = offset
-                self.subdivide_level[face] = next_level
-
-            self.virtual_used.fill_(used)
-            self._active_max_level = max(
-                getattr(self, "_active_max_level", 0),
-                max(next_level for _, next_level, _, _ in accepted),
-            )
+        new_levels = self.subdivide_level.clone()
+        for face, next_level, _, _ in accepted:
+            new_levels[face] = next_level
+        self._rebuild_embeddings(new_levels)
 
         self._update_sampling_weights()
         print(
