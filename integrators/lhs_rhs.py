@@ -323,11 +323,17 @@ def render_rhs(
     active_nr = active & ~null_face & si.is_valid() & not_emitter
 
     if profiler is None:
-        out = model(si, v, buv)
+        out = model(si, v, buv, pack_rhs_inputs=True)
     else:
         profiler.stop_segment("rhs.path_core")
         with profiler.measure("rhs.model"):
-            out = model(si, v, buv, profiler=profiler)
+            out = model(
+                si,
+                v,
+                buv,
+                profiler=profiler,
+                pack_rhs_inputs=True,
+            )
 
     Le = mi.Color3f(result)
     out_mi = mi.Color3f(

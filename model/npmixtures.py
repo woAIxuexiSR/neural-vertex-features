@@ -7,7 +7,7 @@ import numpy as np
 import os
 
 from encoding.hash_grid import HashGrid
-from encoding.vertex_feature import VertexFeature
+from encoding.vertex_feature import VertexFeature, point2_to_torch
 from integrators.lhs_rhs import extract_input, vector3_to_torch
 
 mi.set_variant(os.environ.get("MITSUBA_VARIANT", "cuda_rgb"))
@@ -92,6 +92,7 @@ class NPMixtures(nn.Module):
         buv,
         face_idx=None,
         profiler=None,
+        pack_rhs_inputs=False,
     ):
 
         with dr.suspend_grad():
@@ -115,7 +116,8 @@ class NPMixtures(nn.Module):
         elif self.encoding_type == "vertex":
             x = self.spatial_encoding(
                 si,
-                buv,
+                point2_to_torch(buv, dr.width(si.p))
+                if pack_rhs_inputs else buv,
                 face_idx=face_idx,
                 profiler=profiler,
             )

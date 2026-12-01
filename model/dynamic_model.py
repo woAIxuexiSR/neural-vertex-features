@@ -149,6 +149,7 @@ class DynamicModel(nn.Module):
         buv,
         face_idx=None,
         profiler=None,
+        pack_rhs_inputs=False,
     ):
         timer = (
             profiler.measure
@@ -162,28 +163,52 @@ class DynamicModel(nn.Module):
 
                 count = dr.width(si.p)
                 pos = (pos - self.bb_min) / (self.bb_max - self.bb_min)
-                packed = dr.stack(
-                    [
-                        pos.x,
-                        pos.y,
-                        pos.z,
-                        dirs.x,
-                        dirs.y,
-                        dirs.z,
-                        normals.x,
-                        normals.y,
-                        normals.z,
-                        albedo.x,
-                        albedo.y,
-                        albedo.z,
-                    ],
-                    axis=0,
-                ).torch()
-                pos, wi, n, f_d = (
-                    packed.reshape(4, 3, count)
-                    .transpose(1, 2)
-                    .unbind(0)
-                )
+                channels = [
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    dirs.x,
+                    dirs.y,
+                    dirs.z,
+                    normals.x,
+                    normals.y,
+                    normals.z,
+                    albedo.x,
+                    albedo.y,
+                    albedo.z,
+                ]
+                if pack_rhs_inputs:
+                    shape_idx = dr.reinterpret_array(
+                        mi.Int,
+                        dr.reinterpret_array(mi.UInt, si.shape),
+                    )
+                    prim_idx = dr.reinterpret_array(mi.Int, si.prim_index)
+                    valid = si.is_valid()
+                    channels.extend([
+                        buv.x,
+                        buv.y,
+                        mi.Float(shape_idx),
+                        mi.Float(prim_idx),
+                        dr.select(valid, mi.Float(1.0), mi.Float(0.0)),
+                    ])
+                packed = dr.stack(channels, axis=0).torch()
+                packed = packed.reshape(len(channels), count).transpose(0, 1)
+                pos = packed[:, 0:3]
+                wi = packed[:, 3:6]
+                n = packed[:, 6:9]
+                f_d = packed[:, 9:12]
+                buv_torch = packed[:, 12:14] if pack_rhs_inputs else None
+                if pack_rhs_inputs:
+                    shape_idx_torch = packed[:, 14].to(torch.int64)
+                    prim_idx_torch = packed[:, 15].to(torch.int64)
+                    valid_torch = packed[:, 16] > 0.5
+                    rhs_face_idx = self.spatial_encoding.face_idx_from_intersection(
+                        shape_idx_torch,
+                        prim_idx_torch,
+                        valid_torch,
+                    )
+                else:
+                    rhs_face_idx = face_idx
 
                 wi[wi.isnan()] = 0.0
                 n[n.isnan()] = 0.0
@@ -194,8 +219,9 @@ class DynamicModel(nn.Module):
         with timer("model.vertex_features"):
             e = self.spatial_encoding(
                 si,
-                buv,
-                face_idx=face_idx,
+                buv_torch if buv_torch is not None else buv,
+                face_idx=rhs_face_idx,
+                valid_mask=valid_torch if pack_rhs_inputs else None,
                 profiler=profiler,
             )
 

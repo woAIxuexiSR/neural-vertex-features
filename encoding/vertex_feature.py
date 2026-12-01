@@ -1039,7 +1039,48 @@ class VertexFeature(nn.Module):
         return len(accepted)
 
 
-    def forward(self, si, buv, face_idx=None, profiler=None):
+    def face_idx_from_intersection(
+        self,
+        shape_idx,
+        prim_idx,
+        valid_mask,
+    ):
+        """Build safe global face indices from packed RHS intersection data."""
+        shape_idx = shape_idx.to(
+            device=self.foffsets.device,
+            dtype=torch.int64,
+        )
+        prim_idx = prim_idx.to(
+            device=self.foffsets.device,
+            dtype=torch.int64,
+        )
+        valid_mask = valid_mask.to(
+            device=self.foffsets.device,
+            dtype=torch.bool,
+        )
+
+        # Invalid lanes may contain arbitrary shape/primitive values. Make
+        # them safe for the gather below; ``forward`` will keep them masked.
+        safe_shape_idx = torch.where(
+            valid_mask,
+            shape_idx,
+            torch.zeros_like(shape_idx),
+        ).clamp_(min=0, max=self.foffsets.shape[0] - 1)
+        safe_prim_idx = torch.where(
+            valid_mask,
+            prim_idx,
+            torch.zeros_like(prim_idx),
+        ).clamp_min_(0)
+        return self.foffsets[safe_shape_idx] + safe_prim_idx
+
+    def forward(
+        self,
+        si,
+        buv,
+        face_idx=None,
+        valid_mask=None,
+        profiler=None,
+    ):
         timer = (
             profiler.measure
             if profiler is not None
@@ -1068,7 +1109,13 @@ class VertexFeature(nn.Module):
                     buv[:, 1].clamp_(min=0)
                     buv[:, 1] = torch.minimum(
                         buv[:, 1], 1 - buv[:, 0])
-                    mask = si.is_valid().torch().to(torch.bool)
+                    if valid_mask is None:
+                        mask = si.is_valid().torch().to(torch.bool)
+                    else:
+                        mask = valid_mask.to(
+                            device=face_idx.device,
+                            dtype=torch.bool,
+                        )
                     if mask.shape[0] != face_idx.shape[0]:
                         mask = torch.ones(
                             face_idx.shape[0],
