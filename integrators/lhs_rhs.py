@@ -37,24 +37,14 @@ def extract_input(si: mi.SurfaceInteraction3f):
     si_view.wi = mi.Point3f([0.353553, 0.353553, 0.866025])
     bsdf = si_view.bsdf()
 
-    diffuse_reflectance = bsdf.eval_attribute_3(
-        "diffuse_reflectance", si_view)
-    reflectance = bsdf.eval_attribute_3("reflectance", si_view)
+    # Use Mitsuba's unified BSDF feature interface instead of querying
+    # material-specific attributes. This correctly handles nested BSDFs such
+    # as mask/twosided, including their opacity and texture, while also
+    # providing a nonzero material factor for glossy conductors.
     bsdf_features = bsdf.eval_features(si_view)
-    has_diffuse_reflectance = bsdf.has_attribute(
-        "diffuse_reflectance")
-    has_reflectance = bsdf.has_attribute("reflectance")
-    albedo = dr.select(
-        has_diffuse_reflectance,
-        diffuse_reflectance,
-        dr.select(
-            has_reflectance,
-            reflectance,
-            # Glossy BSDFs such as roughconductor do not expose a
-            # diffuse/reflectance attribute. Their effective reflectance
-            # is available through the modern BSDF feature interface.
-            bsdf_features.specular_reflectance,
-        ),
+    albedo = (
+        bsdf_features.diffuse_albedo
+        + bsdf_features.specular_reflectance
     )
 
     return pos, dirs, normals, albedo

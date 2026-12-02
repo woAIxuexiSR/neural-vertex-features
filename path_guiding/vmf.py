@@ -71,7 +71,8 @@ def _rotate_from_z(local_direction, mean):
 
 def _sample_component(mean, kappa, sample):
     safe_kappa = kappa.clamp_min(KAPPA_EPS)
-    one_minus_y = (1.0 - sample[:, 1]).clamp_min(1e-6)
+    one_minus_y = (1.0 - sample[:, 1]).clamp_min(
+        torch.finfo(sample.dtype).tiny)
     cos_theta = 1.0 + torch.log(
         (1.0 - one_minus_y) * torch.exp(-2.0 * safe_kappa)
         + one_minus_y

@@ -1,0 +1,29 @@
+{
+    "scene": "scenes/veach-ajar/scene.xml",
+    "output": "veach-ajar-path-guiding",
+    "train": {
+        "train_frames": 128,
+        "render_frames": 128,
+        "spp_per_frame": 1,
+        "max_depth": 6,
+        "guide_fraction": 0.5,
+        "guide_warmup_frames": 0,
+        "training_batch_size": 262144,
+        "learning_rate": 0.001,
+        "max_importance_weight": null,
+        "seed": 7,
+        "image_name": "path_guided.exr",
+        "model_name": "path_guiding.pth"
+    },
+    "model": {
+        "encoding_type": "hash_grid",
+        "feature_dim": 2,
+        "n_levels": 8,
+        "base_resolution": 16,
+        "per_level_scale": 2.0,
+        "log2_hashmap_size": 19,
+        "n_mixtures": 8,
+        "n_hidden_layers": 4,
+        "n_neurons": 128
+    }
+}
