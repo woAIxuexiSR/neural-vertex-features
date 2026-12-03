@@ -8,6 +8,8 @@ subdivision level doubles the number of segments per edge.
 The training and inference paths have also been optimized for better
 performance.
 
+(See the `main` branch for the previous version.)
+
 ## Requirements
 
 **Tested environment**
