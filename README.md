@@ -2,6 +2,8 @@
 
 Code release for "Vertex Features for Neural Global Illumination" (SIGGRAPH Asia 2025).
 
+(The `modern-mitsuba` branch updates the project to a newer Mitsuba API, improves training speed by approximately 10x, and provides a modest inference speedup. See that branch for details.)
+
 ## Requirements
 
 **Platform**
