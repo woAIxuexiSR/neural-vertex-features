@@ -2,22 +2,53 @@
 
 Code release for "Vertex Features for Neural Global Illumination" (SIGGRAPH Asia 2025).
 
+The subdivision strategy has been changed to dyadic subdivision, so each
+subdivision level doubles the number of segments per edge.
+
+The training and inference paths have also been optimized for better
+performance.
+
 ## Requirements
 
-**Platform**
-- Windows 10 / Ubuntu 20.04
-- CUDA 12.2
+**Tested environment**
 
-**Dependencies**
-- Python 3.10
-- PyTorch 2.1.0
-- [tiny-cuda-nn](https://github.com/NVlabs/tiny-cuda-nn)
-- numpy, tqdm, torch_scatter
-- imgui, glfw, pyopengl, pycuda (for interactive viewer)
+- Ubuntu 22.04
+- Python 3.12.16
+- CUDA Toolkit 12.6
+- PyTorch 2.7.1 with CUDA 12.6
+- [tiny-cuda-nn](https://github.com/NVlabs/tiny-cuda-nn) 2.0
+- `numpy`, `tqdm`, `tensorboard`, `torch-scatter`, and `matplotlib`
+- Mitsuba 3.10.0.dev1, pinned to commit
+  `aa01500f57770a4ef0b067693cae08b3e8a2ac73`
+- Dr.Jit 1.6.0.dev1
+
+The interactive viewer in `test.py` additionally requires `imgui`,
+`PyOpenGL`, `pycuda`, and `glfw`. These packages are not required for
+training or offline rendering.
+
+## Cloning the Repository
+
+Clone the repository together with the pinned Mitsuba source tree:
+
+```bash
+git clone --recurse-submodules <repository-url>
+cd neural-vertex-features
+```
+
+For an existing clone:
+
+```bash
+git submodule update --init --recursive
+```
 
 ## Compiling Mitsuba 3 from Source
 
-This project uses a [modified fork](https://github.com/woAIxuexiSR/mitsuba3) of Mitsuba 3 (included as a submodule) that exposes barycentric coordinates from ray intersections. It also requires the `cuda_rgb` variant, which is not available in pre-built binaries. You need to compile it from source.
+This project uses the official
+[Mitsuba 3](https://github.com/mitsuba-renderer/mitsuba3) source tree,
+included as a submodule and pinned to commit
+`aa01500f57770a4ef0b067693cae08b3e8a2ac73`. It requires the `cuda_rgb`
+variant, which is not available in pre-built binaries, so Mitsuba must be
+compiled from source.
 
 Refer to the [official documentation](https://mitsuba.readthedocs.io/en/stable/src/developer_guide/compiling.html) for building on different platforms. On Windows:
 
