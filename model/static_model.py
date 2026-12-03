@@ -99,11 +99,10 @@ class StaticModel(nn.Module):
         profiler=None,
         pack_rhs_inputs=False,
     ):
-        timer = (
-            profiler.measure
-            if profiler is not None
-            else lambda _: nullcontext()
-        )
+        # Keep the profiler argument for the shared model interface. Detailed
+        # model timings are intentionally omitted; the training loop measures
+        # the larger render stages.
+        timer = lambda _: nullcontext()
 
         with timer("model.drjit_to_torch"):
             with dr.suspend_grad():

@@ -172,12 +172,11 @@ def train(dscene, model, config, out_dir, profile_steps=0):
         with timer("train.optimizer"):
             optimizer.step()
 
-        with timer("train.maintenance"):
-            tqdm_iter.set_description(f"loss: {loss_value:.4f}")
-            if step % CLEANUP_INTERVAL == CLEANUP_INTERVAL - 1:
-                torch.cuda.empty_cache()
-                dr.flush_malloc_cache()
-                gc.collect()
+        tqdm_iter.set_description(f"loss: {loss_value:.4f}")
+        if step % CLEANUP_INTERVAL == CLEANUP_INTERVAL - 1:
+            torch.cuda.empty_cache()
+            dr.flush_malloc_cache()
+            gc.collect()
 
         if config.get("use_subdivide", False) and step > subdivide_start and step < subdivide_end:
             with timer("adapt.subdivide"):

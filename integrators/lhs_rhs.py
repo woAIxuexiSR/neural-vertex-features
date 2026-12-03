@@ -141,17 +141,13 @@ def render_lhs(
             si.wi.z < 0
         ))
         
-        if profiler is None:
-            out = model(si, v, buv, face_idx=face_idx)
-        else:
-            with profiler.measure("lhs.model"):
-                out = model(
-                    si,
-                    v,
-                    buv,
-                    face_idx=face_idx,
-                    profiler=profiler,
-                )
+        out = model(
+            si,
+            v,
+            buv,
+            face_idx=face_idx,
+            profiler=profiler,
+        )
 
         not_emitter = (Le.x == 0.0) & (Le.y == 0.0) & (Le.z == 0.0)
         active_nr = valid & not_emitter
@@ -176,9 +172,6 @@ def render_rhs(
     model,
     profiler=None,
 ):
-
-    if profiler is not None:
-        profiler.start_segment("rhs.path_core")
 
     si: mi.SurfaceInteraction3f = mi.SurfaceInteraction3f(si)
     ray: mi.Ray3f = si.spawn_ray(si.to_world(si.wi))
@@ -312,18 +305,13 @@ def render_rhs(
     )
     active_nr = active & ~null_face & si.is_valid() & not_emitter
 
-    if profiler is None:
-        out = model(si, v, buv, pack_rhs_inputs=True)
-    else:
-        profiler.stop_segment("rhs.path_core")
-        with profiler.measure("rhs.model"):
-            out = model(
-                si,
-                v,
-                buv,
-                profiler=profiler,
-                pack_rhs_inputs=True,
-            )
+    out = model(
+        si,
+        v,
+        buv,
+        profiler=profiler,
+        pack_rhs_inputs=True,
+    )
 
     Le = mi.Color3f(result)
     out_mi = mi.Color3f(

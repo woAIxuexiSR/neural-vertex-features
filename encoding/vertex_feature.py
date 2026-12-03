@@ -1081,11 +1081,9 @@ class VertexFeature(nn.Module):
         valid_mask=None,
         profiler=None,
     ):
-        timer = (
-            profiler.measure
-            if profiler is not None
-            else lambda _: nullcontext()
-        )
+        # Vertex preparation is part of the enclosing model/render stage.
+        # Avoid synchronizing separately for every internal operation.
+        timer = lambda _: nullcontext()
 
         with timer("vertex.prepare"):
             with timer("vertex.index_transfer"):
